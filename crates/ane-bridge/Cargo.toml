@@ -1,0 +1,13 @@
+[package]
+name = "ane-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency double-buffered PingPong E-core async bridge for synchronous DRM_IOCTL_ANE_EXEC + read-only ane-probe"
+
+[dependencies]
+ane-abi = { path = "../ane-abi" }
+
+[[bin]]
+name = "ane-probe"
+path = "src/bin/ane-probe.rs"

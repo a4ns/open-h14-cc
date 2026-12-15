@@ -1,0 +1,8 @@
+[package]
+name = "ane-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency no_std ARM64 Linux 7.3 DRM ANE (H13/H14/H16/H17) & udmabuf/dma-buf UAPI definitions"
+
+[dependencies]
