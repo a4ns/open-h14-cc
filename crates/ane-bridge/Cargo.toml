@@ -11,3 +11,7 @@ ane-abi = { path = "../ane-abi" }
 [[bin]]
 name = "ane-probe"
 path = "src/bin/ane-probe.rs"
+
+[[bin]]
+name = "h14-cc"
+path = "src/bin/h14_cc.rs"

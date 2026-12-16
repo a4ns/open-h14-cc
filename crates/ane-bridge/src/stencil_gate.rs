@@ -1186,6 +1186,15 @@ pub fn eval_graph_f64_oracle(
                             };
                             v * sig
                         }
+                        ActivationKind::Relu => v.max(0.0),
+                        ActivationKind::Sigmoid => {
+                            if v >= 0.0 {
+                                1.0 / (1.0 + (-v).exp())
+                            } else {
+                                let ev = v.exp();
+                                ev / (1.0 + ev)
+                            }
+                        }
                     })
                     .collect()
             }
@@ -1248,6 +1257,52 @@ pub fn eval_graph_f64_oracle(
                                 let li = ld.shape.flat_index(n, c, h, w);
                                 let ri = rd.shape.flat_index(rn, rc, rh, rw);
                                 out[li] = alpha * lhs[li] + beta * rhs[ri];
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            H14Op::DepthwiseConv1d(op) => {
+                let inp_d = graph.require_tensor(op.input)?;
+                let out_d = graph.require_tensor(op.output)?;
+                let x = env
+                    .get(&op.input)
+                    .ok_or(IrError::MissingInputData(op.input))?;
+                let w = env
+                    .get(&op.weight)
+                    .ok_or(IrError::MissingInputData(op.weight))?;
+                let bias = match op.bias {
+                    Some(bid) => Some(env.get(&bid).ok_or(IrError::MissingInputData(bid))?),
+                    None => None,
+                };
+                let (n_cnt, c_cnt, h_cnt, w_in) =
+                    (inp_d.shape.n, inp_d.shape.c, inp_d.shape.h, inp_d.shape.w);
+                let w_out = out_d.shape.w;
+                let k = op.kernel_size;
+                let left_pad = op.padding as isize;
+                let out_numel = out_d
+                    .shape
+                    .numel()
+                    .ok_or(IrError::SizeOverflow("oracle dwconv1d output"))?;
+                let mut out = vec![0.0f64; out_numel];
+                for n in 0..n_cnt {
+                    for c in 0..c_cnt {
+                        let b_val = bias.map_or(0.0, |bv| bv[c]);
+                        let w_base = c * k;
+                        for h in 0..h_cnt {
+                            for ow in 0..w_out {
+                                let mut acc = 0.0f64;
+                                for ki in 0..k {
+                                    let iw =
+                                        (ow * op.stride + ki * op.dilation) as isize - left_pad;
+                                    if iw >= 0 && (iw as usize) < w_in {
+                                        let xi = inp_d.shape.flat_index(n, c, h, iw as usize);
+                                        acc += x[xi] * w[w_base + ki];
+                                    }
+                                }
+                                let oi = out_d.shape.flat_index(n, c, h, ow);
+                                out[oi] = acc + b_val;
                             }
                         }
                     }

@@ -417,11 +417,23 @@ pub struct SramMemoryReport {
     pub meets_island_floor: bool,
 }
 
+/// Tiling strategy selected by [`schedule_graph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TileStrategy {
+    /// Entire graph fits in a single SRAM-resident island (`tile_count == 1`).
+    Untiled,
+    /// Strategy 1: all graph ops remain fused inside SRAM across slices of `TensorAxis`.
+    FusedSpatial(TensorAxis),
+    /// Strategy 2: per-op 3D `(M, N, K)` / channel / slice tiling.
+    PerOp3d,
+}
+
 /// Finalized, verified static H14G SRAM schedule for an [`H14Graph`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TileSchedule {
     pub graph_name: String,
     pub config: SchedulerConfig,
+    pub strategy: TileStrategy,
     /// Primary static SRAM allocations (full graph for untiled; tile-0 template for tiled).
     pub allocations: Vec<SramAllocation>,
     pub tiles: Vec<ScheduledTile>,
@@ -1083,6 +1095,7 @@ pub fn schedule_graph(
         let schedule = TileSchedule {
             graph_name: graph.name.clone(),
             config: *config,
+            strategy: TileStrategy::Untiled,
             allocations: untiled_packed.allocations,
             tiles: vec![tile],
             host_bindings,
@@ -1125,6 +1138,7 @@ pub fn schedule_graph(
         let schedule = TileSchedule {
             graph_name: graph.name.clone(),
             config: *config,
+            strategy: TileStrategy::FusedSpatial(plan.axis),
             allocations: plan.template_allocations,
             tiles: plan.tiles,
             host_bindings,
@@ -1158,6 +1172,7 @@ pub fn schedule_graph(
     let schedule = TileSchedule {
         graph_name: graph.name.clone(),
         config: *config,
+        strategy: TileStrategy::PerOp3d,
         allocations: template_allocs,
         tiles,
         host_bindings,
@@ -1367,6 +1382,10 @@ fn detect_fused_tile_axis(graph: &H14Graph) -> Option<(TensorAxis, usize)> {
             H14Op::LayerNorm(ln) => ln.axis != candidate,
             H14Op::Softmax(sm) => sm.axis != candidate && !sm.causal_mask,
             H14Op::Activation(_) | H14Op::ResidualAdd(_) => true,
+            H14Op::DepthwiseConv1d(dw) => {
+                candidate == TensorAxis::H
+                    || (dw.kernel_size == 1 && dw.stride == 1 && dw.padding == 0)
+            }
         });
 
         if ops_compatible {
@@ -1411,6 +1430,7 @@ fn candidate_tile_sizes(total: usize) -> Vec<usize> {
 }
 
 struct FusedTilePlan {
+    axis: TensorAxis,
     tiles: Vec<ScheduledTile>,
     template_allocations: Vec<SramAllocation>,
     naive_sum_bytes: usize,
@@ -1483,6 +1503,7 @@ fn try_fused_spatial_tiling(
     }
 
     Ok(Some(FusedTilePlan {
+        axis,
         tiles,
         template_allocations: full_tile_packed.allocations,
         naive_sum_bytes: total_naive_sum,
@@ -1687,6 +1708,31 @@ fn try_per_op_3d_tiling(
                     out.dtype,
                     rhs_const_bytes,
                     rhs_extra_per_elem,
+                    config.sram_align_bytes,
+                    per_tile_budget,
+                    &mut tiles,
+                    &mut total_naive_sum,
+                    &mut next_tile_index,
+                )?;
+            }
+            H14Op::DepthwiseConv1d(dw) => {
+                let inp = graph.require_tensor(dw.input)?;
+                let wt = graph.require_tensor(dw.weight)?;
+                let out = graph.require_tensor(dw.output)?;
+                emit_depthwise_conv1d_channel_tiles(
+                    &node.name,
+                    op_idx,
+                    dw.input,
+                    dw.weight,
+                    dw.bias,
+                    dw.output,
+                    inp.shape,
+                    out.shape,
+                    dw.kernel_size,
+                    inp.dtype,
+                    wt.dtype,
+                    out.dtype,
+                    dw.accumulate_fp32 && out.dtype != DType::Fp32,
                     config.sram_align_bytes,
                     per_tile_budget,
                     &mut tiles,
@@ -2047,6 +2093,191 @@ fn emit_slice_tiled_op(
         });
         *next_tile_index += 1;
         s0 += cur;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_depthwise_conv1d_channel_tiles(
+    op_name: &str,
+    op_idx: usize,
+    input_id: TensorId,
+    weight_id: TensorId,
+    bias_id: Option<TensorId>,
+    output_id: TensorId,
+    inp_shape: TensorShape,
+    out_shape: TensorShape,
+    kernel_size: usize,
+    inp_dtype: DType,
+    wt_dtype: DType,
+    out_dtype: DType,
+    need_accum: bool,
+    align_bytes: usize,
+    per_tile_budget: usize,
+    tiles: &mut Vec<ScheduledTile>,
+    total_naive_sum: &mut usize,
+    next_tile_index: &mut usize,
+) -> Result<(), ScheduleError> {
+    let total_c = inp_shape.c;
+    let w_out = out_shape.w;
+
+    let tile_peak_for_c = |cur_c: usize| -> Option<usize> {
+        let in_b = TensorShape::nchw(inp_shape.n, cur_c, inp_shape.h, inp_shape.w)
+            .ane_padded_bytes(inp_dtype)?;
+        let wt_b = TensorShape::nchw(cur_c, 1, 1, kernel_size).ane_padded_bytes(wt_dtype)?;
+        let out_b = TensorShape::nchw(out_shape.n, cur_c, out_shape.h, w_out)
+            .ane_padded_bytes(out_dtype)?;
+        let bias_b = if bias_id.is_some() {
+            checked_align_up(cur_c.checked_mul(out_dtype.bytes_per_elem())?, align_bytes)?
+        } else {
+            0
+        };
+        let acc_b = if need_accum {
+            checked_align_up(
+                cur_c.min(64).checked_mul(w_out.min(64))?.checked_mul(4)?,
+                align_bytes,
+            )?
+        } else {
+            0
+        };
+        checked_align_up(in_b, align_bytes)?
+            .checked_add(checked_align_up(wt_b, align_bytes)?)?
+            .checked_add(checked_align_up(out_b, align_bytes)?)?
+            .checked_add(bias_b)?
+            .checked_add(acc_b)
+    };
+
+    let mut tile_c = total_c.max(1);
+    loop {
+        if let Some(peak) = tile_peak_for_c(tile_c)
+            && peak <= per_tile_budget
+        {
+            break;
+        }
+        if tile_c <= 1 {
+            let req = tile_peak_for_c(1).unwrap_or(usize::MAX);
+            return Err(ScheduleError::SramBudgetExceeded {
+                required_bytes: req,
+                budget_bytes: per_tile_budget,
+                hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+            });
+        }
+        tile_c = shrink_dim(tile_c);
+    }
+
+    let mut c0 = 0usize;
+    while c0 < total_c {
+        let cur_c = (total_c - c0).min(tile_c);
+        let in_raw = TensorShape::nchw(inp_shape.n, cur_c, inp_shape.h, inp_shape.w)
+            .ane_padded_bytes(inp_dtype)
+            .ok_or(ScheduleError::SizeOverflow("dwconv1d tile input"))?;
+        let wt_raw = TensorShape::nchw(cur_c, 1, 1, kernel_size)
+            .ane_padded_bytes(wt_dtype)
+            .ok_or(ScheduleError::SizeOverflow("dwconv1d tile weight"))?;
+        let out_raw = TensorShape::nchw(out_shape.n, cur_c, out_shape.h, w_out)
+            .ane_padded_bytes(out_dtype)
+            .ok_or(ScheduleError::SizeOverflow("dwconv1d tile output"))?;
+
+        let mut lifetimes = vec![
+            BufferLifetime {
+                buffer_id: 0,
+                tensor_id: Some(input_id),
+                owner_node: None,
+                name: format!("{op_name}_in_ctile"),
+                kind: BufferKind::GraphInput,
+                raw_bytes: in_raw,
+                aligned_bytes: align_up(in_raw, align_bytes),
+                start_step: 0,
+                end_step: 0,
+                inplace_alias_of: None,
+            },
+            BufferLifetime {
+                buffer_id: 1,
+                tensor_id: Some(weight_id),
+                owner_node: None,
+                name: format!("{op_name}_wt_ctile"),
+                kind: BufferKind::Weight,
+                raw_bytes: wt_raw,
+                aligned_bytes: align_up(wt_raw, align_bytes),
+                start_step: 0,
+                end_step: 0,
+                inplace_alias_of: None,
+            },
+            BufferLifetime {
+                buffer_id: 2,
+                tensor_id: Some(output_id),
+                owner_node: None,
+                name: format!("{op_name}_out_ctile"),
+                kind: BufferKind::GraphOutput,
+                raw_bytes: out_raw,
+                aligned_bytes: align_up(out_raw, align_bytes),
+                start_step: 0,
+                end_step: 0,
+                inplace_alias_of: None,
+            },
+        ];
+
+        let mut next_id = 3u32;
+        let mut dma_in = in_raw.saturating_add(wt_raw);
+        if let Some(bid) = bias_id {
+            let bias_raw = cur_c.saturating_mul(out_dtype.bytes_per_elem());
+            dma_in = dma_in.saturating_add(bias_raw);
+            lifetimes.push(BufferLifetime {
+                buffer_id: next_id,
+                tensor_id: Some(bid),
+                owner_node: None,
+                name: format!("{op_name}_bias_ctile"),
+                kind: BufferKind::Weight,
+                raw_bytes: bias_raw,
+                aligned_bytes: align_up(bias_raw, align_bytes),
+                start_step: 0,
+                end_step: 0,
+                inplace_alias_of: None,
+            });
+            next_id += 1;
+        }
+        if need_accum {
+            let acc_raw = cur_c.min(64).saturating_mul(w_out.min(64)).saturating_mul(4);
+            lifetimes.push(BufferLifetime {
+                buffer_id: next_id,
+                tensor_id: None,
+                owner_node: None,
+                name: format!("{op_name}_fp32_accum"),
+                kind: BufferKind::OpScratch,
+                raw_bytes: acc_raw,
+                aligned_bytes: align_up(acc_raw, align_bytes),
+                start_step: 0,
+                end_step: 0,
+                inplace_alias_of: None,
+            });
+        }
+
+        let packed = pack_lifetimes(&lifetimes, align_bytes)?;
+        if packed.peak_sram_bytes > per_tile_budget {
+            return Err(ScheduleError::SramBudgetExceeded {
+                required_bytes: packed.peak_sram_bytes,
+                budget_bytes: per_tile_budget,
+                hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+            });
+        }
+        *total_naive_sum = total_naive_sum.saturating_add(packed.naive_sum_bytes);
+
+        tiles.push(ScheduledTile {
+            tile_index: *next_tile_index,
+            op_start: op_idx,
+            op_end: op_idx + 1,
+            m_range: TileRange::new(0, w_out),
+            n_range: TileRange::new(c0, cur_c),
+            k_range: TileRange::new(0, kernel_size),
+            accumulate_partial: false,
+            peak_sram_bytes: packed.peak_sram_bytes,
+            dma_in_bytes: dma_in,
+            dma_out_bytes: out_raw,
+            sram_allocations: packed.allocations,
+        });
+        *next_tile_index += 1;
+        c0 += cur_c;
     }
 
     Ok(())

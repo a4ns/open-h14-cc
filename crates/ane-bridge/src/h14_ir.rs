@@ -705,7 +705,7 @@ impl TensorAxis {
     }
 }
 
-/// Canonical opcode byte for the 5 Week-4 StencilANE kill-gate ops (used by `hwx_emit`).
+/// Canonical opcode byte for H14G IR operators (5 Week-4 StencilANE kill-gate ops + Audio-DSP ops).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OpOpcode {
@@ -714,6 +714,7 @@ pub enum OpOpcode {
     Activation = 0x03,
     Softmax = 0x04,
     ResidualAdd = 0x05,
+    DepthwiseConv1d = 0x06,
 }
 
 impl OpOpcode {
@@ -726,6 +727,7 @@ impl OpOpcode {
             0x03 => Some(Self::Activation),
             0x04 => Some(Self::Softmax),
             0x05 => Some(Self::ResidualAdd),
+            0x06 => Some(Self::DepthwiseConv1d),
             _ => None,
         }
     }
@@ -739,6 +741,7 @@ impl OpOpcode {
             Self::Activation => "ACTIVATION",
             Self::Softmax => "SOFTMAX",
             Self::ResidualAdd => "RESIDUAL_ADD",
+            Self::DepthwiseConv1d => "DEPTHWISE_CONV1D",
         }
     }
 }
@@ -773,7 +776,7 @@ pub struct MatMulDims {
     pub n: usize,
 }
 
-/// Activation variant for [`ActivationOp`] (GELU exact, GELU tanh, or SiLU/Swish).
+/// Activation variant for [`ActivationOp`] (GELU exact, GELU tanh, SiLU/Swish, ReLU, or Sigmoid).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivationKind {
@@ -783,6 +786,10 @@ pub enum ActivationKind {
     GeluTanh = 1,
     /// Sigmoid Linear Unit (Swish-1): `x / (1 + exp(-x))`.
     Silu = 2,
+    /// Rectified Linear Unit: `max(0.0, x)`.
+    Relu = 3,
+    /// Logistic Sigmoid: `1 / (1 + exp(-x))` (ideal ratio mask / neural VAD gate).
+    Sigmoid = 4,
 }
 
 impl ActivationKind {
@@ -792,6 +799,8 @@ impl ActivationKind {
             0 => Some(Self::GeluExact),
             1 => Some(Self::GeluTanh),
             2 => Some(Self::Silu),
+            3 => Some(Self::Relu),
+            4 => Some(Self::Sigmoid),
             _ => None,
         }
     }
@@ -886,7 +895,66 @@ pub struct ResidualAddOp {
     pub allow_inplace_lhs: bool,
 }
 
-/// The 5 Week-4 StencilANE kill-gate operator enum.
+/// Operator 6: Per-channel temporal/spectral 1D Depthwise Convolution along `W`.
+///
+/// Layout: `input [N, C, H, W_in] * weight [C, 1, 1, K] (+ bias [1, C, 1, 1]) -> output [N, C, H, W_out]`.
+/// When `causal == true`, applies `padding` zeros exclusively on the left (zero future lookahead,
+/// ideal for real-time 16 kHz / 20 ms streaming audio DSP). When `causal == false`, applies
+/// symmetric `padding` on both left and right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthwiseConv1dOp {
+    pub input: TensorId,
+    pub weight: TensorId,
+    pub bias: Option<TensorId>,
+    pub output: TensorId,
+    pub kernel_size: usize,
+    pub stride: usize,
+    pub padding: usize,
+    pub dilation: usize,
+    pub causal: bool,
+    pub accumulate_fp32: bool,
+}
+
+/// Compute output width `W_out` for a 1D depthwise convolution.
+#[must_use]
+pub const fn depthwise_conv1d_out_len(
+    w_in: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+    causal: bool,
+) -> Option<usize> {
+    if w_in == 0 || kernel_size == 0 || stride == 0 || dilation == 0 {
+        return None;
+    }
+    let Some(k_minus_1) = kernel_size.checked_sub(1) else {
+        return None;
+    };
+    let Some(dilated_span) = k_minus_1.checked_mul(dilation) else {
+        return None;
+    };
+    let Some(eff_k) = dilated_span.checked_add(1) else {
+        return None;
+    };
+    let total_pad = if causal {
+        padding
+    } else {
+        let Some(p2) = padding.checked_mul(2) else {
+            return None;
+        };
+        p2
+    };
+    let Some(padded_w) = w_in.checked_add(total_pad) else {
+        return None;
+    };
+    if padded_w < eff_k {
+        return None;
+    }
+    Some((padded_w - eff_k) / stride + 1)
+}
+
+/// H14G IR operator enum (5 Week-4 StencilANE kill-gate ops + `DepthwiseConv1d` for audio DSP).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum H14Op {
     MatMulConv1x1(MatMulConv1x1Op),
@@ -894,6 +962,7 @@ pub enum H14Op {
     Activation(ActivationOp),
     Softmax(SoftmaxOp),
     ResidualAdd(ResidualAddOp),
+    DepthwiseConv1d(DepthwiseConv1dOp),
 }
 
 impl H14Op {
@@ -906,6 +975,7 @@ impl H14Op {
             Self::Activation(_) => OpOpcode::Activation,
             Self::Softmax(_) => OpOpcode::Softmax,
             Self::ResidualAdd(_) => OpOpcode::ResidualAdd,
+            Self::DepthwiseConv1d(_) => OpOpcode::DepthwiseConv1d,
         }
     }
 
@@ -918,6 +988,7 @@ impl H14Op {
             Self::Activation(op) => op.output,
             Self::Softmax(op) => op.output,
             Self::ResidualAdd(op) => op.output,
+            Self::DepthwiseConv1d(op) => op.output,
         }
     }
 
@@ -952,6 +1023,13 @@ impl H14Op {
                 ids.push(op.lhs);
                 ids.push(op.rhs);
             }
+            Self::DepthwiseConv1d(op) => {
+                ids.push(op.input);
+                ids.push(op.weight);
+                if let Some(b) = op.bias {
+                    ids.push(b);
+                }
+            }
         }
         ids
     }
@@ -962,9 +1040,11 @@ impl H14Op {
         match self {
             Self::Activation(op) => Some(op.input),
             Self::ResidualAdd(op) if op.allow_inplace_lhs => Some(op.lhs),
-            Self::MatMulConv1x1(_) | Self::LayerNorm(_) | Self::Softmax(_) | Self::ResidualAdd(_) => {
-                None
-            }
+            Self::MatMulConv1x1(_)
+            | Self::LayerNorm(_)
+            | Self::Softmax(_)
+            | Self::ResidualAdd(_)
+            | Self::DepthwiseConv1d(_) => None,
         }
     }
 
@@ -997,6 +1077,8 @@ impl H14Op {
                 let per_elem = match op.kind {
                     ActivationKind::GeluExact | ActivationKind::GeluTanh => 10,
                     ActivationKind::Silu => 6,
+                    ActivationKind::Relu => 1,
+                    ActivationKind::Sigmoid => 5,
                 };
                 Ok(numel.saturating_mul(per_elem))
             }
@@ -1008,6 +1090,14 @@ impl H14Op {
             Self::ResidualAdd(op) => {
                 let numel = graph.require_tensor(op.output)?.shape.numel().unwrap_or(0) as u64;
                 Ok(numel.saturating_mul(3))
+            }
+            Self::DepthwiseConv1d(op) => {
+                let out_numel = graph.require_tensor(op.output)?.shape.numel().unwrap_or(0) as u64;
+                let mac_flops = out_numel
+                    .saturating_mul(op.kernel_size as u64)
+                    .saturating_mul(2);
+                let bias_flops = if op.bias.is_some() { out_numel } else { 0 };
+                Ok(mac_flops.saturating_add(bias_flops))
             }
         }
     }
@@ -1038,6 +1128,16 @@ impl H14Op {
                 let outer = inp.shape.numel().unwrap_or(0) / inp.shape.dim(op.axis).max(1);
                 // Store per-slice FP32 max + sum_exp (8 B per reduction slice).
                 outer.saturating_mul(8)
+            }
+            Self::DepthwiseConv1d(op) => {
+                let out = graph.require_tensor(op.output)?;
+                if op.accumulate_fp32 && out.dtype != DType::Fp32 {
+                    let strip_c = out.shape.c.min(64);
+                    let strip_w = out.shape.w.min(64);
+                    strip_c.saturating_mul(strip_w).saturating_mul(4)
+                } else {
+                    0
+                }
             }
             Self::Activation(_) | Self::ResidualAdd(_) => 0,
         };
@@ -1594,6 +1694,79 @@ impl H14Graph {
                 }
                 Ok(())
             }
+            H14Op::DepthwiseConv1d(dw) => {
+                if dw.kernel_size == 0 || dw.stride == 0 || dw.dilation == 0 {
+                    return Err(IrError::InvalidAttribute {
+                        op: "DepthwiseConv1d",
+                        detail: format!(
+                            "kernel_size={}, stride={}, dilation={} must all be >= 1",
+                            dw.kernel_size, dw.stride, dw.dilation
+                        ),
+                    });
+                }
+                if dw.stride > u16::MAX as usize || dw.padding > u16::MAX as usize {
+                    return Err(IrError::InvalidAttribute {
+                        op: "DepthwiseConv1d",
+                        detail: format!(
+                            "stride={} or padding={} exceeds u16 wire range",
+                            dw.stride, dw.padding
+                        ),
+                    });
+                }
+                let inp = self.require_tensor(dw.input)?;
+                let wt = self.require_tensor(dw.weight)?;
+                let out = self.require_tensor(dw.output)?;
+
+                let expected_wt = TensorShape::nchw(inp.shape.c, 1, 1, dw.kernel_size);
+                if wt.shape != expected_wt {
+                    return Err(IrError::ShapeMismatch {
+                        context: "DepthwiseConv1d.weight",
+                        detail: format!(
+                            "expected {:?}, got {:?}",
+                            expected_wt.dims(),
+                            wt.shape.dims()
+                        ),
+                    });
+                }
+                let Some(w_out) = depthwise_conv1d_out_len(
+                    inp.shape.w,
+                    dw.kernel_size,
+                    dw.stride,
+                    dw.padding,
+                    dw.dilation,
+                    dw.causal,
+                ) else {
+                    return Err(IrError::InvalidAttribute {
+                        op: "DepthwiseConv1d",
+                        detail: format!(
+                            "invalid output width for w_in={}, k={}, stride={}, pad={}, dilation={}, causal={}",
+                            inp.shape.w, dw.kernel_size, dw.stride, dw.padding, dw.dilation, dw.causal
+                        ),
+                    });
+                };
+                let expected_out = TensorShape::nchw(inp.shape.n, inp.shape.c, inp.shape.h, w_out);
+                if out.shape != expected_out {
+                    return Err(IrError::ShapeMismatch {
+                        context: "DepthwiseConv1d.output",
+                        detail: format!(
+                            "expected {:?}, got {:?}",
+                            expected_out.dims(),
+                            out.shape.dims()
+                        ),
+                    });
+                }
+                if let Some(bias_id) = dw.bias {
+                    let b = self.require_tensor(bias_id)?;
+                    let b_numel = b.shape.numel().unwrap_or(0);
+                    if b_numel != inp.shape.c {
+                        return Err(IrError::ShapeMismatch {
+                            context: "DepthwiseConv1d.bias",
+                            detail: format!("expected {} bias elements, got {}", inp.shape.c, b_numel),
+                        });
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1902,6 +2075,87 @@ impl H14GraphBuilder {
         self.activation(name, input, ActivationKind::Silu, approx, out_dtype)
     }
 
+    /// Convenience helper for `ReLU` (`max(0.0, x)`).
+    pub fn relu(
+        &mut self,
+        name: impl Into<String>,
+        input: TensorId,
+        out_dtype: DType,
+    ) -> Result<TensorId, IrError> {
+        self.activation(name, input, ActivationKind::Relu, ActivationApprox::ExactFp32, out_dtype)
+    }
+
+    /// Convenience helper for `Sigmoid` (`1 / (1 + exp(-x))`).
+    pub fn sigmoid(
+        &mut self,
+        name: impl Into<String>,
+        input: TensorId,
+        approx: ActivationApprox,
+        out_dtype: DType,
+    ) -> Result<TensorId, IrError> {
+        self.activation(name, input, ActivationKind::Sigmoid, approx, out_dtype)
+    }
+
+    /// Append a per-channel `DepthwiseConv1d` node along `W`.
+    ///
+    /// Expects `weight` with shape `[C, 1, 1, kernel_size]` and optional `bias` with `C` elements.
+    #[allow(clippy::too_many_arguments)]
+    pub fn depthwise_conv1d(
+        &mut self,
+        name: impl Into<String>,
+        input: TensorId,
+        weight: TensorId,
+        bias: Option<TensorId>,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+        causal: bool,
+        out_dtype: DType,
+    ) -> Result<TensorId, IrError> {
+        let inp_shape = self.get_tensor(input)?.shape;
+        let wt_shape = self.get_tensor(weight)?.shape;
+        let kernel_size = wt_shape.w;
+        let Some(w_out) =
+            depthwise_conv1d_out_len(inp_shape.w, kernel_size, stride, padding, dilation, causal)
+        else {
+            return Err(IrError::InvalidAttribute {
+                op: "DepthwiseConv1d",
+                detail: format!(
+                    "cannot compute output width for w_in={}, k={}, stride={}, pad={}, dilation={}, causal={}",
+                    inp_shape.w, kernel_size, stride, padding, dilation, causal
+                ),
+            });
+        };
+        let out_shape = TensorShape::nchw(inp_shape.n, inp_shape.c, inp_shape.h, w_out);
+        let name = name.into();
+        let out_id = self.push_tensor(
+            format!("{name}_out"),
+            out_shape,
+            out_dtype,
+            MemoryRole::Activation,
+            MemorySpace::H14Sram,
+            None,
+        )?;
+        let node_id = self.next_node_id();
+        self.nodes.push(H14Node {
+            id: node_id,
+            name,
+            op: H14Op::DepthwiseConv1d(DepthwiseConv1dOp {
+                input,
+                weight,
+                bias,
+                output: out_id,
+                kernel_size,
+                stride,
+                padding,
+                dilation,
+                causal,
+                accumulate_fp32: true,
+            }),
+        });
+        Ok(out_id)
+    }
+
     /// Append a `Softmax` node along `axis`.
     pub fn softmax(
         &mut self,
@@ -2028,11 +2282,16 @@ fn maybe_quantize(x: f32, dtype: DType, precision: EvalPrecision) -> f32 {
 /// Evaluate an activation scalar in exact FP32 or H14G approximation mode.
 #[must_use]
 pub fn eval_activation_scalar(x: f32, kind: ActivationKind, approx: ActivationApprox) -> f32 {
+    if kind == ActivationKind::Relu {
+        return x.max(0.0);
+    }
     match approx {
         ActivationApprox::ExactFp32 => eval_activation_exact_f32(x, kind),
         ActivationApprox::PolyTanh => match kind {
             ActivationKind::GeluExact | ActivationKind::GeluTanh => eval_gelu_tanh_f32(x),
             ActivationKind::Silu => eval_silu_f32(x),
+            ActivationKind::Relu => x.max(0.0),
+            ActivationKind::Sigmoid => eval_sigmoid_f32(x),
         },
         ActivationApprox::AneLut256 => eval_activation_lut256(x, kind),
     }
@@ -2047,6 +2306,8 @@ fn eval_activation_exact_f32(x: f32, kind: ActivationKind) -> f32 {
         }
         ActivationKind::GeluTanh => eval_gelu_tanh_f32(x),
         ActivationKind::Silu => eval_silu_f32(x),
+        ActivationKind::Relu => x.max(0.0),
+        ActivationKind::Sigmoid => eval_sigmoid_f32(x),
     }
 }
 
@@ -2056,6 +2317,17 @@ fn eval_gelu_tanh_f32(x: f32) -> f32 {
     const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
     let inner = SQRT_2_OVER_PI * (xd + 0.044715 * xd * xd * xd);
     (0.5 * xd * (1.0 + inner.tanh())) as f32
+}
+
+fn eval_sigmoid_f32(x: f32) -> f32 {
+    let xd = f64::from(x);
+    let sig = if xd >= 0.0 {
+        1.0 / (1.0 + (-xd).exp())
+    } else {
+        let e = xd.exp();
+        e / (1.0 + e)
+    };
+    sig as f32
 }
 
 fn eval_silu_f32(x: f32) -> f32 {
@@ -2070,19 +2342,26 @@ fn eval_silu_f32(x: f32) -> f32 {
 }
 
 /// 256-segment piecewise linear LUT matching H14G activation LUT behavior
-/// (`[-6.0, 6.0]` for Gaussian-tail GELU; `[-11.0, 11.0]` for logistic-tail SiLU; `<5e-4` everywhere).
+/// (`[-6.0, 6.0]` for Gaussian-tail GELU; `[-11.0, 11.0]` for logistic-tail SiLU & Sigmoid; `<5e-4` everywhere).
 fn eval_activation_lut256(x: f32, kind: ActivationKind) -> f32 {
+    if kind == ActivationKind::Relu {
+        return x.max(0.0);
+    }
     const SEGMENTS: usize = 256;
     let (lo, hi) = match kind {
         ActivationKind::GeluExact | ActivationKind::GeluTanh => (-6.0f32, 6.0f32),
-        ActivationKind::Silu => (-11.0f32, 11.0f32),
+        ActivationKind::Silu | ActivationKind::Sigmoid => (-11.0f32, 11.0f32),
+        ActivationKind::Relu => return x.max(0.0),
     };
 
     if x <= lo {
         return 0.0;
     }
     if x >= hi {
-        return x;
+        return match kind {
+            ActivationKind::Sigmoid => 1.0,
+            _ => x,
+        };
     }
 
     let step = (hi - lo) / (SEGMENTS as f32);
@@ -2163,6 +2442,7 @@ fn eval_single_op(
         H14Op::Activation(act) => eval_activation_op(graph, act, env, precision),
         H14Op::Softmax(sm) => eval_softmax_op(graph, sm, env, precision),
         H14Op::ResidualAdd(add) => eval_residual_add(graph, add, env, precision),
+        H14Op::DepthwiseConv1d(dw) => eval_depthwise_conv1d(graph, dw, env, precision),
     }
 }
 
@@ -2436,6 +2716,86 @@ fn eval_residual_add(
                     let ri = rs.flat_index(rn, rc, rh, rw);
                     let val = op.alpha * lhs[li] + op.beta * rhs[ri];
                     out[li] = maybe_quantize(val, out_desc.dtype, precision);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn eval_depthwise_conv1d(
+    graph: &H14Graph,
+    op: &DepthwiseConv1dOp,
+    env: &BTreeMap<TensorId, Vec<f32>>,
+    precision: EvalPrecision,
+) -> Result<Vec<f32>, IrError> {
+    let inp_desc = graph.require_tensor(op.input)?;
+    let wt_desc = graph.require_tensor(op.weight)?;
+    let out_desc = graph.require_tensor(op.output)?;
+    let inp = env.get(&op.input).ok_or(IrError::MissingInputData(op.input))?;
+    let wt = env.get(&op.weight).ok_or(IrError::MissingInputData(op.weight))?;
+    let bias = match op.bias {
+        Some(bid) => Some(env.get(&bid).ok_or(IrError::MissingInputData(bid))?),
+        None => None,
+    };
+
+    let n_cnt = inp_desc.shape.n;
+    let c_cnt = inp_desc.shape.c;
+    let h_cnt = inp_desc.shape.h;
+    let w_in = inp_desc.shape.w;
+    let w_out = out_desc.shape.w;
+    let k = op.kernel_size;
+    let left_pad = op.padding as isize;
+    let int8_mac = precision == EvalPrecision::H14Fp16AccumFp32
+        && inp_desc.dtype == DType::Int8
+        && wt_desc.dtype == DType::Int8;
+
+    let out_numel = out_desc
+        .shape
+        .numel()
+        .ok_or(IrError::SizeOverflow("DepthwiseConv1d output numel"))?;
+    let mut out = vec![0.0f32; out_numel];
+
+    for n in 0..n_cnt {
+        for c in 0..c_cnt {
+            let b_val = bias.map_or(0.0f32, |bv| bv[c]);
+            let w_base = c * k;
+            for h in 0..h_cnt {
+                for ow in 0..w_out {
+                    let acc = if int8_mac {
+                        let mut acc_i32 = 0i32;
+                        for ki in 0..k {
+                            let iw = (ow * op.stride + ki * op.dilation) as isize - left_pad;
+                            if iw >= 0 && (iw as usize) < w_in {
+                                let xi = inp_desc.shape.flat_index(n, c, h, iw as usize);
+                                let xv = inp[xi].round().clamp(-128.0, 127.0) as i32;
+                                let wv = wt[w_base + ki].round().clamp(-128.0, 127.0) as i32;
+                                acc_i32 = acc_i32.saturating_add(xv * wv);
+                            }
+                        }
+                        acc_i32 as f32
+                    } else {
+                        let mut acc_f = 0.0f32;
+                        for ki in 0..k {
+                            let iw = (ow * op.stride + ki * op.dilation) as isize - left_pad;
+                            if iw >= 0 && (iw as usize) < w_in {
+                                let xi = inp_desc.shape.flat_index(n, c, h, iw as usize);
+                                let xv = inp[xi];
+                                let wv = wt[w_base + ki];
+                                if op.accumulate_fp32 || precision == EvalPrecision::Fp32Reference {
+                                    acc_f += xv * wv;
+                                } else {
+                                    acc_f = quantize_f32_to_f16(
+                                        acc_f + quantize_f32_to_f16(xv * wv),
+                                    );
+                                }
+                            }
+                        }
+                        acc_f
+                    };
+                    let oi = out_desc.shape.flat_index(n, c, h, ow);
+                    out[oi] = maybe_quantize(acc + b_val, out_desc.dtype, precision);
                 }
             }
         }

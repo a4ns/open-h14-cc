@@ -23,9 +23,12 @@
 //! **Safety guardrail:** This crate NEVER unblacklists or `modprobe`s `ane_t6021`.
 //! [`LiveDrmAneExecutor`] only operates on an already-opened caller-owned fd.
 
+pub mod audio_dsp;
 pub mod h14_ir;
 pub mod hwx_emit;
 pub mod pingpong_runtime;
+pub mod sim;
+pub mod smt_export;
 pub mod stencil_gate;
 pub mod tile_scheduler;
 

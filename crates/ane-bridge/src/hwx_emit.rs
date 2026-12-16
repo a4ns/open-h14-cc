@@ -39,11 +39,11 @@ use ane_abi::{
 };
 
 use crate::h14_ir::{
-    ActivationApprox, ActivationKind, ActivationOp, DType, EvalPrecision, H14_SRAM_ALIGN_BYTES,
-    H14Graph, H14Node, H14Op, IrError, LayerNormOp, MatMulConv1x1Op, MatMulForm, MemoryRole,
-    MemorySpace, NodeId, OpOpcode, ResidualAddOp, SoftmaxOp, TensorAxis, TensorDesc, TensorId,
-    TensorShape, align_up, checked_align_up, eval_graph, pack_f32_slice_to_f16_le,
-    unpack_f16_le_to_f32,
+    ActivationApprox, ActivationKind, ActivationOp, DType, DepthwiseConv1dOp, EvalPrecision,
+    H14_SRAM_ALIGN_BYTES, H14Graph, H14Node, H14Op, IrError, LayerNormOp, MatMulConv1x1Op,
+    MatMulForm, MemoryRole, MemorySpace, NodeId, OpOpcode, ResidualAddOp, SoftmaxOp, TensorAxis,
+    TensorDesc, TensorId, TensorShape, align_up, checked_align_up, eval_graph,
+    pack_f32_slice_to_f16_le, unpack_f16_le_to_f32,
 };
 use crate::tile_scheduler::{
     BufferKind, H14_HARD_SRAM_LIMIT_BYTES, ScheduleError, ScheduledTile, SramAllocation,
@@ -862,13 +862,15 @@ impl H14TaskDescriptor {
                 }
             }
             OpOpcode::Activation => {
-                if (self.subop_flags & !0x1f) != 0 {
+                // Bit layout: bits 0..=1 = kind[1:0], bits 2..=3 = approx[1:0], bit 4 = inplace, bit 5 = kind[2].
+                if (self.subop_flags & !0x3f) != 0 {
                     return Err(HwxError::NonZeroReservedField("td.subop_flags(Activation)"));
                 }
-                if ActivationKind::from_u8(self.subop_flags & 0x03).is_none() {
+                let raw_kind = (self.subop_flags & 0x03) | (((self.subop_flags >> 5) & 0x01) << 2);
+                if ActivationKind::from_u8(raw_kind).is_none() {
                     return Err(HwxError::InvalidTaskDescriptor {
                         td_index: idx,
-                        detail: format!("invalid ActivationKind={}", self.subop_flags & 0x03),
+                        detail: format!("invalid ActivationKind={raw_kind}"),
                     });
                 }
                 if ActivationApprox::from_u8((self.subop_flags >> 2) & 0x03).is_none() {
@@ -946,6 +948,46 @@ impl H14TaskDescriptor {
                     });
                 }
             }
+            OpOpcode::DepthwiseConv1d => {
+                if (self.subop_flags & !0x07) != 0 {
+                    return Err(HwxError::NonZeroReservedField(
+                        "td.subop_flags(DepthwiseConv1d)",
+                    ));
+                }
+                if self.src1_tensor_id == HWX_NO_ID {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "DepthwiseConv1d requires weight src1_tensor_id".to_string(),
+                    });
+                }
+                let has_bias = (self.subop_flags & (1 << 1)) != 0;
+                if has_bias != (self.src2_tensor_id != HWX_NO_ID) {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "DepthwiseConv1d has_bias flag mismatches src2_tensor_id"
+                            .to_string(),
+                    });
+                }
+                if self.aux_k_or_stride == 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "DepthwiseConv1d kernel_size must be > 0".to_string(),
+                    });
+                }
+                let stride = self.param0_bits & 0xffff;
+                if stride == 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "DepthwiseConv1d stride must be > 0".to_string(),
+                    });
+                }
+                if self.param1_bits == 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "DepthwiseConv1d dilation must be > 0".to_string(),
+                    });
+                }
+            }
         }
 
         Ok(())
@@ -974,14 +1016,16 @@ impl H14TaskDescriptor {
                 eps: f32::from_bits(self.param0_bits),
                 rms_norm: (self.subop_flags & (1 << 2)) != 0,
             }),
-            OpOpcode::Activation => H14Op::Activation(ActivationOp {
-                kind: ActivationKind::from_u8(self.subop_flags & 0x03)
-                    .unwrap_or(ActivationKind::GeluExact),
-                approx: ActivationApprox::from_u8((self.subop_flags >> 2) & 0x03)
-                    .unwrap_or(ActivationApprox::ExactFp32),
-                input: TensorId(self.src0_tensor_id),
-                output: TensorId(self.dst_tensor_id),
-            }),
+            OpOpcode::Activation => {
+                let raw_kind = (self.subop_flags & 0x03) | (((self.subop_flags >> 5) & 0x01) << 2);
+                H14Op::Activation(ActivationOp {
+                    kind: ActivationKind::from_u8(raw_kind).unwrap_or(ActivationKind::GeluExact),
+                    approx: ActivationApprox::from_u8((self.subop_flags >> 2) & 0x03)
+                        .unwrap_or(ActivationApprox::ExactFp32),
+                    input: TensorId(self.src0_tensor_id),
+                    output: TensorId(self.dst_tensor_id),
+                })
+            }
             OpOpcode::Softmax => H14Op::Softmax(SoftmaxOp {
                 input: TensorId(self.src0_tensor_id),
                 output: TensorId(self.dst_tensor_id),
@@ -996,6 +1040,18 @@ impl H14TaskDescriptor {
                 alpha: f32::from_bits(self.param0_bits),
                 beta: f32::from_bits(self.param1_bits),
                 allow_inplace_lhs: (self.subop_flags & (1 << 0)) != 0,
+            }),
+            OpOpcode::DepthwiseConv1d => H14Op::DepthwiseConv1d(DepthwiseConv1dOp {
+                input: TensorId(self.src0_tensor_id),
+                weight: TensorId(self.src1_tensor_id),
+                bias: (self.src2_tensor_id != HWX_NO_ID).then_some(TensorId(self.src2_tensor_id)),
+                output: TensorId(self.dst_tensor_id),
+                kernel_size: self.aux_k_or_stride as usize,
+                stride: (self.param0_bits & 0xffff) as usize,
+                padding: ((self.param0_bits >> 16) & 0xffff) as usize,
+                dilation: self.param1_bits as usize,
+                causal: (self.subop_flags & (1 << 2)) != 0,
+                accumulate_fp32: (self.subop_flags & (1 << 0)) != 0,
             }),
         };
         Ok(op)
@@ -2296,7 +2352,9 @@ fn lower_one_node_td(
                 .row_stride_bytes(inp_desc.dtype)
                 .unwrap_or(H14_SRAM_ALIGN_BYTES) as u32;
             let src0_off = find_sram_offset(&tile.sram_allocations, act.input, BufferKind::GraphInput);
-            let mut flags = ((act.kind as u8) & 0x03) | (((act.approx as u8) & 0x03) << 2);
+            let kind_u8 = act.kind as u8;
+            let mut flags =
+                (kind_u8 & 0x03) | (((act.approx as u8) & 0x03) << 2) | (((kind_u8 >> 2) & 0x01) << 5);
             if src0_off == dst_sram_offset && tile.sram_allocations.iter().any(|a| a.tensor_id == Some(out_id) && a.aliased_from.is_some()) {
                 flags |= 1 << 4;
             }
@@ -2344,6 +2402,28 @@ fn lower_one_node_td(
                 stride,
                 add.alpha.to_bits(),
                 add.beta.to_bits(),
+            )
+        }
+        H14Op::DepthwiseConv1d(dw) => {
+            let mut flags = 0u8;
+            if dw.accumulate_fp32 {
+                flags |= 1 << 0;
+            }
+            if dw.bias.is_some() {
+                flags |= 1 << 1;
+            }
+            if dw.causal {
+                flags |= 1 << 2;
+            }
+            let param0 = (dw.stride as u32 & 0xffff) | (((dw.padding as u32) & 0xffff) << 16);
+            (
+                dw.input,
+                Some(dw.weight),
+                dw.bias,
+                flags,
+                dw.kernel_size as u32,
+                param0,
+                dw.dilation as u32,
             )
         }
     };
@@ -3163,10 +3243,13 @@ pub fn disassemble_td(td: &H14TaskDescriptor) -> String {
             format!("axis={axis} rms={rms} gamma={gamma} beta={beta} eps={eps:.3e}")
         }
         OpOpcode::Activation => {
-            let kind = match ActivationKind::from_u8(td.subop_flags & 0x03) {
+            let raw_kind = (td.subop_flags & 0x03) | (((td.subop_flags >> 5) & 0x01) << 2);
+            let kind = match ActivationKind::from_u8(raw_kind) {
                 Some(ActivationKind::GeluExact) => "gelu_exact",
                 Some(ActivationKind::GeluTanh) => "gelu_tanh",
                 Some(ActivationKind::Silu) => "silu",
+                Some(ActivationKind::Relu) => "relu",
+                Some(ActivationKind::Sigmoid) => "sigmoid",
                 None => "unknown",
             };
             let approx = match ActivationApprox::from_u8((td.subop_flags >> 2) & 0x03) {
@@ -3191,6 +3274,18 @@ pub fn disassemble_td(td: &H14TaskDescriptor) -> String {
             let beta = f32::from_bits(td.param1_bits);
             format!(
                 "alpha={alpha:.6} beta={beta:.6} allow_inplace={allow_ip} inplace={active_ip}"
+            )
+        }
+        OpOpcode::DepthwiseConv1d => {
+            let fp32_acc = (td.subop_flags & (1 << 0)) != 0;
+            let bias = (td.subop_flags & (1 << 1)) != 0;
+            let causal = (td.subop_flags & (1 << 2)) != 0;
+            let stride = td.param0_bits & 0xffff;
+            let padding = (td.param0_bits >> 16) & 0xffff;
+            let dilation = td.param1_bits;
+            format!(
+                "k={} stride={stride} pad={padding} dil={dilation} causal={causal} bias={bias} fp32_acc={fp32_acc}",
+                td.aux_k_or_stride
             )
         }
     };
