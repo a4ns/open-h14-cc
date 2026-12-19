@@ -38,8 +38,10 @@ use ane_abi::H14_SRAM_BYTES;
 
 use crate::audio_dsp::{AudioDspConfig, build_soz_audio_dsp_graph};
 use crate::h14_ir::{
-    ActivationApprox, ActivationKind, DType, H14_SRAM_ALIGN_BYTES, H14GraphBuilder, NodeId,
-    OpOpcode, TensorId, TensorShape, build_stencil_ane_five_op_block,
+    ActivationApprox, ActivationKind, AttentionMaskKind, DType, H14_SRAM_ALIGN_BYTES,
+    H14GraphBuilder, NodeId, OpOpcode, QuantGroupSize, TensorId, TensorShape,
+    build_stencil_ane_five_op_block, flash_attention_scratch_layout,
+    quantize_weight_int4_grouped,
 };
 use crate::hwx_emit::{
     DecodedHwx, EmitConfig, HWX_NO_ID, HwxSramAllocRecord, HwxTensorRecord, compile_and_emit,
@@ -531,6 +533,34 @@ pub fn export_schedule_safety_smt2(
                         if ca.raw_bytes != na.raw_bytes {
                             checks.push("true".to_string());
                         }
+                        if ca.name.ends_with("_flash_scratch") {
+                            let cur_q = cur
+                                .sram_allocations
+                                .iter()
+                                .enumerate()
+                                .find(|(_, a)| a.buffer_id == 0);
+                            let nxt_q = nxt
+                                .sram_allocations
+                                .iter()
+                                .enumerate()
+                                .find(|(_, a)| a.buffer_id == 0);
+                            match (cur_q, nxt_q) {
+                                (Some((qi, qa)), Some((qj, qb))) => {
+                                    checks.push(format!(
+                                        "(not (= t{t_idx}_b{qi}_phys t{}_b{qj}_phys))",
+                                        t_idx + 1
+                                    ));
+                                    checks.push(format!(
+                                        "(not (= t{t_idx}_b{qi}_len t{}_b{qj}_len))",
+                                        t_idx + 1
+                                    ));
+                                    if qa.raw_bytes != qb.raw_bytes {
+                                        checks.push("true".to_string());
+                                    }
+                                }
+                                _ => checks.push("true".to_string()),
+                            }
+                        }
                     }
                     _ => checks.push("true".to_string()),
                 }
@@ -702,7 +732,11 @@ pub fn export_schedule_safety_smt2(
             "; --- Decoded HWX Task Descriptor Exact SRAM Span & Non-Overlap Checks ({} TDs) ---",
             hwx.task_descriptors.len()
         );
+        let mut last_flash_first_kv_bc: Option<usize> = None;
         for (td_pos, td) in hwx.task_descriptors.iter().enumerate() {
+            if td.opcode == OpOpcode::FlashAttention && (td.subop_flags & (1 << 3)) != 0 {
+                last_flash_first_kv_bc = Some(td.tile_k_len as usize);
+            }
             td_count_checked += 1;
             let v_td = format!("v_td_{td_pos}_sram");
             let mut sub_checks: Vec<String> = Vec::new();
@@ -940,6 +974,7 @@ pub fn export_schedule_safety_smt2(
                     let src1_shares_src2 = s2.0 == s1.0
                         && s2.1 == s1.1
                         && s2.2 == s1.2
+                        && td.opcode != OpOpcode::QuantizedMatMul
                         && (schedule.strategy != TileStrategy::PerOp3d
                             || td.opcode == OpOpcode::LayerNorm);
                     if !src1_shares_src2 {
@@ -1038,7 +1073,127 @@ pub fn export_schedule_safety_smt2(
                         bv64(s2.2)
                     ));
                 }
+
+                // FlashAttention Obligation 6: verify internal (O_acc, m_i, l_i, S_tile)
+                // scratch sub-arena bounds, 64 B alignment, containment, and 6-way non-overlap,
+                // plus TD-level pinned Q_tile and scratch invariance across KV-split tiles.
+                if td.opcode == OpOpcode::FlashAttention {
+                    let (bh_g_opt, br, bc_for_layout, d_head) =
+                        if schedule.strategy == TileStrategy::PerOp3d {
+                            let is_first_kv = (td.subop_flags & (1 << 3)) != 0;
+                            let bc = if is_first_kv {
+                                td.tile_k_len as usize
+                            } else {
+                                last_flash_first_kv_bc.unwrap_or(td.tile_k_len as usize)
+                            };
+                            if !is_first_kv {
+                                if td_pos == 0 {
+                                    sub_checks.push("true".to_string());
+                                } else {
+                                    let prev_td = &hwx.task_descriptors[td_pos - 1];
+                                    if prev_td.opcode != OpOpcode::FlashAttention {
+                                        sub_checks.push("true".to_string());
+                                    }
+                                    sub_checks.push(format!(
+                                        "(not (= {} {}))",
+                                        bv64(u64::from(td.src0_sram_offset)),
+                                        bv64(u64::from(prev_td.src0_sram_offset))
+                                    ));
+                                    sub_checks.push(format!(
+                                        "(not (= {} {}))",
+                                        bv64(u64::from(td.scratch_sram_offset)),
+                                        bv64(u64::from(prev_td.scratch_sram_offset))
+                                    ));
+                                    sub_checks.push(format!(
+                                        "(not (= {} {}))",
+                                        bv64(u64::from(td.scratch_sram_bytes)),
+                                        bv64(u64::from(prev_td.scratch_sram_bytes))
+                                    ));
+                                }
+                            }
+                            (
+                                (td.dim_n as usize).checked_mul(td.tile_n_len as usize),
+                                td.tile_m_len as usize,
+                                bc,
+                                td.dim_w as usize,
+                            )
+                        } else {
+                            (
+                                (td.dim_n as usize).checked_mul(td.dim_c as usize),
+                                td.dim_h as usize,
+                                td.aux_k_or_stride as usize,
+                                td.dim_w as usize,
+                            )
+                        };
+                    match bh_g_opt
+                        .and_then(|bh_g| flash_attention_scratch_layout(bh_g, br, bc_for_layout, d_head))
+                    {
+                        Some(layout) => {
+                            let layout_total = layout.total_bytes as u64;
+                            sub_checks.push(format!(
+                                "(bvult {} {})",
+                                bv64(sc_len),
+                                bv64(layout_total)
+                            ));
+                            let sub_arenas = [
+                                (layout.off_o_acc as u64, layout.len_o_acc as u64),
+                                (layout.off_m as u64, layout.len_m as u64),
+                                (layout.off_l as u64, layout.len_l as u64),
+                                (layout.off_s as u64, layout.len_s as u64),
+                            ];
+                            let mut phys_arenas = [(0u64, 0u64); 4];
+                            for (idx, &(rel_off, sub_len)) in sub_arenas.iter().enumerate() {
+                                match sc_off.checked_add(rel_off) {
+                                    Some(phys_off) => {
+                                        phys_arenas[idx] = (phys_off, sub_len);
+                                        if phys_off < bank_base {
+                                            sub_checks.push("true".to_string());
+                                        } else {
+                                            sub_checks.push(format!(
+                                                "(span_bad addr {} {})",
+                                                bv64(phys_off - bank_base),
+                                                bv64(sub_len)
+                                            ));
+                                        }
+                                        sub_checks.push(format!(
+                                            "(span_bad_cap addr {} {} H14_SRAM_BUDGET)",
+                                            bv64(phys_off),
+                                            bv64(sub_len)
+                                        ));
+                                        match rel_off.checked_add(sub_len) {
+                                            Some(rel_end) => {
+                                                sub_checks.push(format!(
+                                                    "(bvugt {} {})",
+                                                    bv64(rel_end),
+                                                    bv64(sc_len)
+                                                ));
+                                            }
+                                            None => sub_checks.push("true".to_string()),
+                                        }
+                                    }
+                                    None => sub_checks.push("true".to_string()),
+                                }
+                            }
+                            for i in 0..4 {
+                                for j in (i + 1)..4 {
+                                    overlap_pairs_checked += 1;
+                                    sub_checks.push(format!(
+                                        "(spans_overlap addr {} {} {} {})",
+                                        bv64(phys_arenas[i].0),
+                                        bv64(phys_arenas[i].1),
+                                        bv64(phys_arenas[j].0),
+                                        bv64(phys_arenas[j].1)
+                                    ));
+                                }
+                            }
+                        }
+                        None => sub_checks.push("true".to_string()),
+                    }
+                }
             } else {
+                if td.opcode == OpOpcode::FlashAttention {
+                    sub_checks.push("true".to_string());
+                }
                 sub_checks.push(format!(
                     "(not (= {} BV64_ZERO))",
                     bv64(u64::from(td.scratch_sram_offset))
@@ -1176,6 +1331,65 @@ pub fn mutate_hwx_inject_td_dst_oob_32mib(valid: &DecodedHwx) -> DecodedHwx {
     mutated
 }
 
+/// Intentionally corrupt a PingPong [`TileSchedule`] by collapsing every tile's
+/// `sram_bank_base_offset` to `0`, injecting a Bank 0 / Bank 1 cross-tile collision. Must return `sat`.
+#[must_use]
+pub fn mutate_schedule_inject_pingpong_bank_collision(valid: &TileSchedule) -> TileSchedule {
+    let mut mutated = valid.clone();
+    mutated.graph_name = format!("{}_MUTATED_PINGPONG_COLLISION", valid.graph_name);
+    for tile in &mut mutated.tiles {
+        tile.sram_bank_base_offset = 0;
+    }
+    mutated
+}
+
+/// Intentionally corrupt a K-split / KV-split [`TileSchedule`] by shifting the first
+/// `accumulate_partial` tile's allocations by `+64 B`, breaking persistent accumulator
+/// (`OpScratch` / pinned `Q_tile`) invariance. Must return `sat`.
+#[must_use]
+pub fn mutate_schedule_inject_persist_accum_drift(valid: &TileSchedule) -> TileSchedule {
+    let mut mutated = valid.clone();
+    mutated.graph_name = format!("{}_MUTATED_PERSIST_ACCUM_DRIFT", valid.graph_name);
+    if let Some(tile) = mutated.tiles.iter_mut().find(|t| t.accumulate_partial) {
+        for alloc in &mut tile.sram_allocations {
+            alloc.sram_offset = alloc.sram_offset.saturating_add(64);
+        }
+        tile.peak_sram_bytes = tile.peak_sram_bytes.saturating_add(64);
+    }
+    mutated
+}
+
+/// Intentionally corrupt a decoded [`DecodedHwx`] containing a `QuantizedMatMul` TD by aliasing
+/// `src2_sram_offset` (`scale_zero`) onto `src1_sram_offset` (`weight_q4`). Must return `sat`.
+#[must_use]
+pub fn mutate_hwx_inject_quant_scale_alias(valid: &DecodedHwx) -> DecodedHwx {
+    let mut mutated = valid.clone();
+    if let Some(td) = mutated
+        .task_descriptors
+        .iter_mut()
+        .find(|td| td.opcode == OpOpcode::QuantizedMatMul)
+    {
+        td.src2_sram_offset = td.src1_sram_offset;
+    }
+    mutated
+}
+
+/// Intentionally corrupt a decoded [`DecodedHwx`] containing a `FlashAttention` TD by shrinking
+/// its `scratch_sram_bytes` by `-64 B` below the required `(O_acc, m_i, l_i, S_tile)` layout.
+/// Must return `sat`.
+#[must_use]
+pub fn mutate_hwx_inject_flash_scratch_underflow(valid: &DecodedHwx) -> DecodedHwx {
+    let mut mutated = valid.clone();
+    if let Some(td) = mutated
+        .task_descriptors
+        .iter_mut()
+        .find(|td| td.opcode == OpOpcode::FlashAttention)
+    {
+        td.scratch_sram_bytes = td.scratch_sram_bytes.saturating_sub(64);
+    }
+    mutated
+}
+
 /// Compile canonical workloads and emit the full `QF_BV` SRAM safety `.smt2` suite into `out_dir`:
 ///
 /// 1. `audio_dsp_sram_safety.smt2` (`unsat`) — Soz 16 kHz / 20 ms voice-enhancement + VAD micro-block
@@ -1239,11 +1453,92 @@ pub fn emit_standard_smt_suite(out_dir: &Path) -> io::Result<Vec<EmittedSmtFile>
     let pp_hwx = compile_and_emit(&tiled_graph, &pp_sched, &EmitConfig::m2_h14_default())
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    // 5..8. Mutated negative soundness witnesses
+    // 4a. Tiled PingPong FlashAttention-2 (GQA + Causal + ALiBi, Bank 0 / Bank 1)
+    let mut b_fa = H14GraphBuilder::new("flash_attn_pingpong_smt");
+    let fa_q = b_fa
+        .input("q", TensorShape::nchw(1, 4, 24, 32), DType::Fp16)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let fa_k = b_fa
+        .input("k", TensorShape::nchw(1, 2, 32, 32), DType::Fp16)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let fa_v = b_fa
+        .input("v", TensorShape::nchw(1, 2, 32, 32), DType::Fp16)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let fa_o = b_fa
+        .flash_attention(
+            "fa",
+            fa_q,
+            fa_k,
+            fa_v,
+            1.0 / 32.0f32.sqrt(),
+            AttentionMaskKind::Causal,
+            0,
+            true,
+            DType::Fp16,
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    b_fa.mark_output(fa_o)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let fa_graph = b_fa.build().map_err(|e| io::Error::other(e.to_string()))?;
+    let mut fa_cfg = SchedulerConfig::with_sram_budget(32 * 1024);
+    fa_cfg.double_buffer_pingpong = true;
+    let fa_sched =
+        schedule_graph(&fa_graph, &fa_cfg).map_err(|e| io::Error::other(e.to_string()))?;
+    let fa_hwx = compile_and_emit(&fa_graph, &fa_sched, &EmitConfig::m2_h14_default())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    // 4b. K-split PingPong W4A16 QuantizedMatMul (Int4Sym, G=64)
+    let (qm_m, qm_k, qm_n) = (16, 256, 64);
+    let qm_g = QuantGroupSize::G64.resolve(qm_k);
+    let k_groups = qm_k / qm_g;
+    let raw_w: Vec<f32> = (0..(qm_n * qm_k))
+        .map(|i| (((i * 17 + 5) % 29) as f32 - 14.0) * 0.03)
+        .collect();
+    let (q4, sz) = quantize_weight_int4_grouped(&raw_w, qm_n, qm_k, qm_g, false)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut b_qm = H14GraphBuilder::new("quant_matmul_int4_smt");
+    let qm_a = b_qm
+        .input("a", TensorShape::matrix2d(qm_m, qm_k), DType::Fp16)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let qm_w = b_qm
+        .weight("w_q4", TensorShape::matrix2d(qm_n, qm_k), DType::Int4Sym, Some(q4))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let qm_sz = b_qm
+        .weight("sz", TensorShape::nchw(1, k_groups, 1, qm_n), DType::Fp16, Some(sz))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let qm_y = b_qm
+        .quantized_matmul(
+            "qmm",
+            qm_a,
+            qm_w,
+            qm_sz,
+            None,
+            QuantGroupSize::G64,
+            true,
+            1.0,
+            1.0,
+            DType::Fp16,
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    b_qm.mark_output(qm_y)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let qm_graph = b_qm.build().map_err(|e| io::Error::other(e.to_string()))?;
+    let mut qm_cfg = SchedulerConfig::with_sram_budget(16 * 1024);
+    qm_cfg.double_buffer_pingpong = true;
+    let qm_sched =
+        schedule_graph(&qm_graph, &qm_cfg).map_err(|e| io::Error::other(e.to_string()))?;
+    let qm_hwx = compile_and_emit(&qm_graph, &qm_sched, &EmitConfig::m2_h14_default())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    // 5..12. Mutated negative soundness witnesses
     let overlap_sched = mutate_schedule_inject_overlap(&audio_sched);
     let oob_sched = mutate_schedule_inject_oob_32mib(&audio_sched);
     let inv_life_sched = mutate_schedule_inject_inverted_lifetime(&audio_sched);
     let td_oob_hwx = mutate_hwx_inject_td_dst_oob_32mib(audio_hwx.decoded());
+    let pp_collision_sched = mutate_schedule_inject_pingpong_bank_collision(&fa_sched);
+    let accum_drift_sched = mutate_schedule_inject_persist_accum_drift(&fa_sched);
+    let quant_alias_hwx = mutate_hwx_inject_quant_scale_alias(qm_hwx.decoded());
+    let flash_underflow_hwx = mutate_hwx_inject_flash_scratch_underflow(fa_hwx.decoded());
 
     let artifacts = vec![
         (
@@ -1287,6 +1582,26 @@ pub fn emit_standard_smt_suite(out_dir: &Path) -> io::Result<Vec<EmittedSmtFile>
             ),
         ),
         (
+            "flash_attn_pingpong_sram_safety.smt2",
+            export_schedule_safety_smt2(
+                "flash_attn_pingpong_sram_safety",
+                &fa_sched,
+                Some(fa_hwx.decoded()),
+                ExpectedSmtVerdict::Unsat,
+                false,
+            ),
+        ),
+        (
+            "quant_matmul_int4_sram_safety.smt2",
+            export_schedule_safety_smt2(
+                "quant_matmul_int4_sram_safety",
+                &qm_sched,
+                Some(qm_hwx.decoded()),
+                ExpectedSmtVerdict::Unsat,
+                false,
+            ),
+        ),
+        (
             "negative_overlap_witness.smt2",
             export_schedule_safety_smt2(
                 "negative_overlap_witness",
@@ -1322,6 +1637,46 @@ pub fn emit_standard_smt_suite(out_dir: &Path) -> io::Result<Vec<EmittedSmtFile>
                 "negative_td_dst_oob_32mib_witness",
                 &audio_sched,
                 Some(&td_oob_hwx),
+                ExpectedSmtVerdict::Sat,
+                true,
+            ),
+        ),
+        (
+            "negative_pingpong_bank_collision_witness.smt2",
+            export_schedule_safety_smt2(
+                "negative_pingpong_bank_collision_witness",
+                &pp_collision_sched,
+                None,
+                ExpectedSmtVerdict::Sat,
+                true,
+            ),
+        ),
+        (
+            "negative_persist_accum_drift_witness.smt2",
+            export_schedule_safety_smt2(
+                "negative_persist_accum_drift_witness",
+                &accum_drift_sched,
+                None,
+                ExpectedSmtVerdict::Sat,
+                true,
+            ),
+        ),
+        (
+            "negative_quant_scale_alias_witness.smt2",
+            export_schedule_safety_smt2(
+                "negative_quant_scale_alias_witness",
+                &qm_sched,
+                Some(&quant_alias_hwx),
+                ExpectedSmtVerdict::Sat,
+                true,
+            ),
+        ),
+        (
+            "negative_flash_scratch_underflow_witness.smt2",
+            export_schedule_safety_smt2(
+                "negative_flash_scratch_underflow_witness",
+                &fa_sched,
+                Some(&flash_underflow_hwx),
                 ExpectedSmtVerdict::Sat,
                 true,
             ),
@@ -1990,5 +2345,298 @@ mod tests {
                 "zeroing TD scratch when tile holds OpScratch must return sat"
             );
         }
+    }
+
+    #[test]
+    fn smt2_flash_attention_whisper_turbo_and_pingpong_prove_unsat_and_catch_all_mutations() {
+        // 1. Production Whisper-large-v3-turbo encoder attention: S=1500, H=20, d=64
+        //    tiled across Bank 0 / Bank 1 PingPong well under 30 MiB (172 MiB naive -> <= 12 MiB!).
+        let mut b_w = H14GraphBuilder::new("whisper_turbo_flash_attn_smt");
+        let wq = b_w
+            .input("q", TensorShape::nchw(1, 20, 1500, 64), DType::Fp16)
+            .unwrap();
+        let wk = b_w
+            .input("k", TensorShape::nchw(1, 20, 1500, 64), DType::Fp16)
+            .unwrap();
+        let wv = b_w
+            .input("v", TensorShape::nchw(1, 20, 1500, 64), DType::Fp16)
+            .unwrap();
+        let wo = b_w
+            .flash_attention(
+                "whisper_enc_fa",
+                wq,
+                wk,
+                wv,
+                1.0 / 64.0f32.sqrt(),
+                AttentionMaskKind::None,
+                0,
+                false,
+                DType::Fp16,
+            )
+            .unwrap();
+        b_w.mark_output(wo).unwrap();
+        let w_graph = b_w.build().unwrap();
+        let mut w_cfg = SchedulerConfig::m2_h14_safe();
+        w_cfg.double_buffer_pingpong = true;
+        let w_sched = schedule_graph(&w_graph, &w_cfg).unwrap();
+        assert_eq!(w_sched.strategy, TileStrategy::PerOp3d);
+        let max_bank_peak = w_sched
+            .tiles
+            .iter()
+            .map(|t| t.peak_sram_bytes)
+            .max()
+            .unwrap_or(0);
+        assert!(max_bank_peak * 2 <= 12 * 1024 * 1024);
+        assert!(w_sched.report.peak_sram_bytes <= w_cfg.sram_budget_bytes);
+        let w_hwx = compile_and_emit(&w_graph, &w_sched, &EmitConfig::m2_h14_default()).unwrap();
+
+        let w_art = export_schedule_safety_smt2(
+            "whisper_turbo_flash_attn",
+            &w_sched,
+            Some(w_hwx.decoded()),
+            ExpectedSmtVerdict::Unsat,
+            false,
+        );
+        assert!(has_balanced_parens(&w_art.smt2_source));
+        assert_eq!(w_art.td_count_checked, w_hwx.decoded().task_descriptors.len());
+        if let Some(verdict) = run_z3_verdict(&w_art.smt2_source) {
+            assert_eq!(
+                verdict, "unsat",
+                "Whisper-turbo 72-tile PingPong FlashAttention + HWX TDs must prove unsat"
+            );
+        }
+
+        // 2. Compact GQA + Causal + ALiBi + tail-sequence FlashAttention PingPong + negative witnesses.
+        let mut b = H14GraphBuilder::new("flash_attn_gqa_causal_smt");
+        let q = b
+            .input("q", TensorShape::nchw(1, 4, 20, 32), DType::Fp16)
+            .unwrap();
+        let k = b
+            .input("k", TensorShape::nchw(1, 2, 28, 32), DType::Fp16)
+            .unwrap();
+        let v = b
+            .input("v", TensorShape::nchw(1, 2, 28, 32), DType::Fp16)
+            .unwrap();
+        let o = b
+            .flash_attention(
+                "fa_gqa",
+                q,
+                k,
+                v,
+                1.0 / 32.0f32.sqrt(),
+                AttentionMaskKind::Causal,
+                0,
+                true,
+                DType::Fp16,
+            )
+            .unwrap();
+        b.mark_output(o).unwrap();
+        let g = b.build().unwrap();
+        let mut cfg = SchedulerConfig::with_sram_budget(32 * 1024);
+        cfg.double_buffer_pingpong = true;
+        let sched = schedule_graph(&g, &cfg).unwrap();
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(sched.tiles.iter().any(|t| t.accumulate_partial));
+        assert!(sched.tiles.iter().any(|t| t.sram_bank_base_offset > 0));
+        let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+
+        let valid = export_schedule_safety_smt2(
+            "flash_attn_gqa_valid",
+            &sched,
+            Some(hwx.decoded()),
+            ExpectedSmtVerdict::Unsat,
+            false,
+        );
+        assert!(has_balanced_parens(&valid.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&valid.smt2_source) {
+            assert_eq!(verdict, "unsat", "valid FlashAttention PingPong must prove unsat");
+        }
+
+        // 2a. PingPong Bank 0/1 collision -> SAT.
+        let pp_bad = mutate_schedule_inject_pingpong_bank_collision(&sched);
+        let neg_pp = export_schedule_safety_smt2(
+            "flash_attn_pp_collision",
+            &pp_bad,
+            None,
+            ExpectedSmtVerdict::Sat,
+            true,
+        );
+        assert!(has_balanced_parens(&neg_pp.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&neg_pp.smt2_source) {
+            assert_eq!(verdict, "sat", "FlashAttention PingPong bank collision must return sat");
+        }
+
+        // 2b. Persistent OpScratch / Q_tile drift across KV-split -> SAT.
+        let drift_bad = mutate_schedule_inject_persist_accum_drift(&sched);
+        let neg_drift = export_schedule_safety_smt2(
+            "flash_attn_persist_drift",
+            &drift_bad,
+            None,
+            ExpectedSmtVerdict::Sat,
+            true,
+        );
+        assert!(has_balanced_parens(&neg_drift.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&neg_drift.smt2_source) {
+            assert_eq!(verdict, "sat", "FlashAttention persistent scratch drift must return sat");
+        }
+
+        // 2c. FlashAttention TD scratch sub-arena underflow (-64 B) -> SAT.
+        let underflow_hwx = mutate_hwx_inject_flash_scratch_underflow(hwx.decoded());
+        let neg_uf = export_schedule_safety_smt2(
+            "flash_attn_scratch_underflow",
+            &sched,
+            Some(&underflow_hwx),
+            ExpectedSmtVerdict::Sat,
+            true,
+        );
+        assert!(has_balanced_parens(&neg_uf.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&neg_uf.smt2_source) {
+            assert_eq!(verdict, "sat", "FlashAttention scratch sub-arena underflow must return sat");
+        }
+
+        // 2d. TD-level Q_tile offset drift on a KV continuation TD -> SAT.
+        let mut q_drift_hwx = hwx.decoded().clone();
+        let cont_td = q_drift_hwx
+            .task_descriptors
+            .iter_mut()
+            .find(|td| (td.subop_flags & (1 << 3)) == 0)
+            .expect("must have KV continuation TD");
+        cont_td.src0_sram_offset = cont_td.src0_sram_offset.saturating_add(64);
+        let neg_qd = export_schedule_safety_smt2(
+            "flash_attn_q_drift",
+            &sched,
+            Some(&q_drift_hwx),
+            ExpectedSmtVerdict::Sat,
+            true,
+        );
+        assert!(has_balanced_parens(&neg_qd.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&neg_qd.smt2_source) {
+            assert_eq!(verdict, "sat", "FlashAttention TD Q_tile drift must return sat");
+        }
+    }
+
+    #[test]
+    fn smt2_quantized_matmul_int4_k_split_proves_unsat_and_catches_scale_alias_and_drift() {
+        let (m, k, n) = (16, 256, 64);
+        let group_elems = QuantGroupSize::G64.resolve(k);
+        let k_groups = k / group_elems;
+        let raw_w: Vec<f32> = (0..(n * k))
+            .map(|i| (((i * 19 + 7) % 31) as f32 - 15.0) * 0.025)
+            .collect();
+        let (q4, sz) = quantize_weight_int4_grouped(&raw_w, n, k, group_elems, false).unwrap();
+
+        let mut b = H14GraphBuilder::new("w4a16_ksplit_smt");
+        let a = b.input("a", TensorShape::matrix2d(m, k), DType::Fp16).unwrap();
+        let w_q4 = b
+            .weight("w_q4", TensorShape::matrix2d(n, k), DType::Int4Sym, Some(q4))
+            .unwrap();
+        let sz_t = b
+            .weight("sz", TensorShape::nchw(1, k_groups, 1, n), DType::Fp16, Some(sz))
+            .unwrap();
+        let y = b
+            .quantized_matmul(
+                "qmm",
+                a,
+                w_q4,
+                sz_t,
+                None,
+                QuantGroupSize::G64,
+                true,
+                1.0,
+                1.0,
+                DType::Fp16,
+            )
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+
+        let mut cfg = SchedulerConfig::with_sram_budget(16 * 1024);
+        cfg.double_buffer_pingpong = true;
+        let sched = schedule_graph(&g, &cfg).unwrap();
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(sched.tiles.iter().any(|t| t.accumulate_partial));
+        let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+
+        let valid = export_schedule_safety_smt2(
+            "w4a16_ksplit_valid",
+            &sched,
+            Some(hwx.decoded()),
+            ExpectedSmtVerdict::Unsat,
+            false,
+        );
+        assert!(has_balanced_parens(&valid.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&valid.smt2_source) {
+            assert_eq!(verdict, "unsat", "valid W4A16 K-split PingPong must prove unsat");
+        }
+
+        // Negative witness 1: scale_zero (src2) aliases weight_q4 (src1) -> SAT.
+        let aliased_hwx = mutate_hwx_inject_quant_scale_alias(hwx.decoded());
+        let neg_alias = export_schedule_safety_smt2(
+            "w4a16_scale_alias",
+            &sched,
+            Some(&aliased_hwx),
+            ExpectedSmtVerdict::Sat,
+            true,
+        );
+        assert!(has_balanced_parens(&neg_alias.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&neg_alias.smt2_source) {
+            assert_eq!(verdict, "sat", "QuantizedMatMul scale_zero alias must return sat");
+        }
+
+        // Negative witness 2: K-split accumulator drift -> SAT.
+        let drift_sched = mutate_schedule_inject_persist_accum_drift(&sched);
+        let neg_drift = export_schedule_safety_smt2(
+            "w4a16_accum_drift",
+            &drift_sched,
+            None,
+            ExpectedSmtVerdict::Sat,
+            true,
+        );
+        assert!(has_balanced_parens(&neg_drift.smt2_source));
+        if let Some(verdict) = run_z3_verdict(&neg_drift.smt2_source) {
+            assert_eq!(verdict, "sat", "QuantizedMatMul K-split accum drift must return sat");
+        }
+    }
+
+    #[test]
+    fn emit_standard_smt_suite_verifies_all_14_obligations_under_z3() {
+        let dir = std::env::temp_dir().join(format!(
+            "open_h14_smt_suite_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let files = emit_standard_smt_suite(&dir).expect("emit_standard_smt_suite");
+        assert_eq!(files.len(), 14);
+        assert_eq!(
+            files
+                .iter()
+                .filter(|f| f.expected_verdict == ExpectedSmtVerdict::Unsat)
+                .count(),
+            6
+        );
+        assert_eq!(
+            files
+                .iter()
+                .filter(|f| f.expected_verdict == ExpectedSmtVerdict::Sat)
+                .count(),
+            8
+        );
+        for f in &files {
+            let src = fs::read_to_string(&f.path).expect("read emitted smt2");
+            assert!(
+                has_balanced_parens(&src),
+                "{} has unbalanced parens",
+                f.filename
+            );
+            if let Some(verdict) = run_z3_verdict(&src) {
+                assert_eq!(
+                    verdict,
+                    f.expected_verdict.as_str(),
+                    "standard SMT suite file `{}` verdict mismatch",
+                    f.filename
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

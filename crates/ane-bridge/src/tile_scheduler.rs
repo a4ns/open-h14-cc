@@ -19,6 +19,8 @@
 //!    the scheduler automatically decomposes it into SRAM-resident tiles verified
 //!    to stay `<= sram_budget_bytes <= 32 MiB`.
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,8 +32,8 @@ use ane_abi::{
 
 use crate::h14_ir::{
     DType, H14Graph, H14Op, H14_PEAK_FP16_TFLOPS, H14_SRAM_ALIGN_BYTES, IrError, MatMulForm,
-    MemoryRole, MemorySpace, NodeId, OpOpcode, TensorAxis, TensorId, TensorShape, align_up,
-    checked_align_up,
+    MemoryRole, MemorySpace, NodeId, OpOpcode, QuantGroupSize, TensorAxis, TensorId, TensorShape,
+    align_up, checked_align_up, flash_attention_scratch_layout,
 };
 
 // ============================================================================
@@ -456,6 +458,24 @@ impl ScheduledTile {
                         && a.tensor_id == Some(tensor_id)
                 })
             }
+            OpOpcode::FlashAttention | OpOpcode::QuantizedMatMul => {
+                let expected_id = match slot {
+                    OperandSlot::Src0 => 0u32,
+                    OperandSlot::Src1 => 1u32,
+                    OperandSlot::Dst => 2u32,
+                    OperandSlot::Src2 => 3u32,
+                };
+                self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == expected_id
+                        && a.tensor_id == Some(tensor_id)
+                        && match slot {
+                            OperandSlot::Dst => a.kind == BufferKind::GraphOutput,
+                            OperandSlot::Src0 | OperandSlot::Src1 | OperandSlot::Src2 => {
+                                matches!(a.kind, BufferKind::GraphInput | BufferKind::Weight)
+                            }
+                        }
+                })
+            }
             OpOpcode::LayerNorm => match slot {
                 OperandSlot::Src0 => self.sram_allocations.iter().find(|a| {
                     a.buffer_id == 0
@@ -824,6 +844,37 @@ impl TileSchedule {
                         ),
                     });
                 }
+                if prev_acc.name.ends_with("_flash_scratch") {
+                    let prev_q = prev.sram_allocations.iter().find(|a| a.buffer_id == 0);
+                    let cur_q = cur.sram_allocations.iter().find(|a| a.buffer_id == 0);
+                    match (prev_q, cur_q) {
+                        (Some(pq), Some(cq))
+                            if pq.sram_offset == cq.sram_offset
+                                && pq.aligned_bytes == cq.aligned_bytes
+                                && pq.raw_bytes == cq.raw_bytes => {}
+                        (Some(pq), Some(cq)) => {
+                            return Err(ScheduleError::OverlapDetected {
+                                buf_a: pq.buffer_id,
+                                buf_b: cq.buffer_id,
+                                detail: format!(
+                                    "FlashAttention Q_tile drifted between tile {} ([{:#x}..{:#x}]) and tile {} ([{:#x}..{:#x}])",
+                                    prev.tile_index,
+                                    pq.sram_offset,
+                                    pq.sram_end(),
+                                    cur.tile_index,
+                                    cq.sram_offset,
+                                    cq.sram_end()
+                                ),
+                            });
+                        }
+                        _ => {
+                            return Err(ScheduleError::InvalidConfig(format!(
+                                "FlashAttention KV-split tile {} missing pinned Q_tile",
+                                cur.tile_index
+                            )));
+                        }
+                    }
+                }
             }
         }
 
@@ -1124,14 +1175,28 @@ fn pack_lifetimes(
 
 /// Deterministic Best-Fit-Decreasing packer that optionally pins `pinned_buf_id`
 /// first at SRAM offset `0` (e.g., persistent K-split accumulators).
-///
-/// Enforces `peak_sram_bytes <= budget_bytes.min(H14_HARD_SRAM_LIMIT_BYTES)` and runs
-/// [`verify_sram_allocations`] on every accepted layout.
 fn pack_lifetimes_pinned(
     lifetimes: &[BufferLifetime],
     align_bytes: usize,
     budget_bytes: usize,
     pinned_buf_id: Option<u32>,
+) -> Result<PackedSram, ScheduleError> {
+    match pinned_buf_id {
+        Some(id) => pack_lifetimes_pinned_slice(lifetimes, align_bytes, budget_bytes, &[id]),
+        None => pack_lifetimes_pinned_slice(lifetimes, align_bytes, budget_bytes, &[]),
+    }
+}
+
+/// Deterministic Best-Fit-Decreasing packer that pins buffers in `pinned_order`
+/// first in exact canonical order (e.g., `[flash_scratch, q_tile]` across KV-split tiles).
+///
+/// Enforces `peak_sram_bytes <= budget_bytes.min(H14_HARD_SRAM_LIMIT_BYTES)` and runs
+/// [`verify_sram_allocations`] on every accepted layout.
+fn pack_lifetimes_pinned_slice(
+    lifetimes: &[BufferLifetime],
+    align_bytes: usize,
+    budget_bytes: usize,
+    pinned_order: &[u32],
 ) -> Result<PackedSram, ScheduleError> {
     if align_bytes == 0 || !align_bytes.is_power_of_two() {
         return Err(ScheduleError::InvalidConfig(format!(
@@ -1180,15 +1245,21 @@ fn pack_lifetimes_pinned(
         born_indices.sort_by(|&ia, &ib| {
             let a = &lifetimes[ia];
             let b = &lifetimes[ib];
-            let a_pinned = pinned_buf_id == Some(a.buffer_id);
-            let b_pinned = pinned_buf_id == Some(b.buffer_id);
-            // Pinned buffer first (fixed offset 0 at step 0), then non-aliases before aliases,
-            // then largest aligned_bytes first, then buffer_id tie-break.
-            b_pinned
-                .cmp(&a_pinned)
-                .then_with(|| a.inplace_alias_of.is_some().cmp(&b.inplace_alias_of.is_some()))
-                .then_with(|| b.aligned_bytes.cmp(&a.aligned_bytes))
-                .then_with(|| a.buffer_id.cmp(&b.buffer_id))
+            let a_pin = pinned_order.iter().position(|&id| id == a.buffer_id);
+            let b_pin = pinned_order.iter().position(|&id| id == b.buffer_id);
+            // Pinned buffers first in exact `pinned_order` rank (fixed offsets at step 0),
+            // then non-aliases before aliases, then largest aligned_bytes first, then buffer_id.
+            match (a_pin, b_pin) {
+                (Some(pa), Some(pb)) => pa.cmp(&pb),
+                (Some(_), None) => core::cmp::Ordering::Less,
+                (None, Some(_)) => core::cmp::Ordering::Greater,
+                (None, None) => a
+                    .inplace_alias_of
+                    .is_some()
+                    .cmp(&b.inplace_alias_of.is_some())
+                    .then_with(|| b.aligned_bytes.cmp(&a.aligned_bytes))
+                    .then_with(|| a.buffer_id.cmp(&b.buffer_id)),
+            }
         });
 
         for idx in born_indices {
@@ -1838,6 +1909,21 @@ fn detect_fused_tile_axis(graph: &H14Graph) -> Option<(TensorAxis, usize)> {
                 candidate == TensorAxis::H
                     || (dw.kernel_size == 1 && dw.stride == 1 && dw.padding == 0)
             }
+            H14Op::FlashAttention(_) => false,
+            H14Op::QuantizedMatMul(qm) => {
+                let wt_is_weight = graph
+                    .tensor(qm.weight_q4)
+                    .is_some_and(|t| t.role == MemoryRole::Weight);
+                let sz_is_weight = graph
+                    .tensor(qm.scale_zero)
+                    .is_some_and(|t| t.role == MemoryRole::Weight);
+                wt_is_weight
+                    && sz_is_weight
+                    && match qm.form {
+                        MatMulForm::Conv1x1 => true,
+                        MatMulForm::MatMul => candidate == TensorAxis::H,
+                    }
+            }
         });
 
         if ops_compatible {
@@ -2267,6 +2353,200 @@ fn try_per_op_3d_tiling(
                     &mut total_naive_sum,
                     &mut next_tile_index,
                 )?;
+            }
+            H14Op::FlashAttention(fa) => {
+                let q = graph.require_tensor(fa.q)?;
+                let k = graph.require_tensor(fa.k)?;
+                let v = graph.require_tensor(fa.v)?;
+                let out = graph.require_tensor(fa.output)?;
+                let (batch, h_q, s_q, d_head) = (q.shape.n, q.shape.c, q.shape.h, q.shape.w);
+                let (h_kv, s_kv) = (k.shape.c, k.shape.h);
+                let gqa_ratio = h_q / h_kv;
+
+                let (tile_hg, tile_br, tile_bc) = find_flash_attention_tile(
+                    batch,
+                    h_q,
+                    h_kv,
+                    s_q,
+                    s_kv,
+                    d_head,
+                    q.dtype,
+                    k.dtype,
+                    out.dtype,
+                    config.sram_align_bytes,
+                    per_tile_budget,
+                )?;
+
+                let k_kind = if k.role == MemoryRole::Weight {
+                    BufferKind::Weight
+                } else {
+                    BufferKind::GraphInput
+                };
+                let v_kind = if v.role == MemoryRole::Weight {
+                    BufferKind::Weight
+                } else {
+                    BufferKind::GraphInput
+                };
+
+                let mut q0 = 0usize;
+                while q0 < s_q {
+                    let cur_br = (s_q - q0).min(tile_br);
+                    let mut h0 = 0usize;
+                    while h0 < h_q {
+                        let cur_hg = (h_q - h0).min(tile_hg);
+                        let cur_hkv = cur_hg / gqa_ratio;
+                        let mut kv0 = 0usize;
+                        while kv0 < s_kv {
+                            let cur_bc = (s_kv - kv0).min(tile_bc);
+                            let is_first_kv = kv0 == 0;
+                            let is_last_kv = kv0 + cur_bc == s_kv;
+
+                            let (lifetimes, dma_in, dma_out, scratch_buf_id) =
+                                build_flash_attention_tile_lifetimes(
+                                    &node.name,
+                                    node.id,
+                                    fa.q,
+                                    fa.k,
+                                    fa.v,
+                                    fa.output,
+                                    batch,
+                                    cur_hg,
+                                    cur_hkv,
+                                    cur_br,
+                                    cur_bc,
+                                    tile_bc,
+                                    d_head,
+                                    q.dtype,
+                                    k.dtype,
+                                    out.dtype,
+                                    k_kind,
+                                    v_kind,
+                                    is_first_kv,
+                                    is_last_kv,
+                                    config.sram_align_bytes,
+                                )?;
+
+                            // Pin both `flash_scratch` (offset 0) and `q_tile` (immediately after)
+                            // across every KV-tile of `(q0, h0)` so tail KV tiles never shift them.
+                            let packed = pack_lifetimes_pinned_slice(
+                                &lifetimes,
+                                config.sram_align_bytes,
+                                per_tile_budget,
+                                &[scratch_buf_id, 0],
+                            )?;
+
+                            total_naive_sum =
+                                total_naive_sum.saturating_add(packed.naive_sum_bytes);
+                            tiles.push(ScheduledTile {
+                                tile_index: next_tile_index,
+                                op_start: op_idx,
+                                op_end: op_idx + 1,
+                                m_range: TileRange::new(q0, cur_br),
+                                n_range: TileRange::new(h0, cur_hg),
+                                k_range: TileRange::new(kv0, cur_bc),
+                                accumulate_partial: !is_first_kv,
+                                sram_bank_base_offset: 0,
+                                peak_sram_bytes: packed.peak_sram_bytes,
+                                dma_in_bytes: dma_in,
+                                dma_out_bytes: dma_out,
+                                sram_allocations: packed.allocations,
+                            });
+                            next_tile_index += 1;
+                            kv0 += cur_bc;
+                        }
+                        h0 += cur_hg;
+                    }
+                    q0 += cur_br;
+                }
+            }
+            H14Op::QuantizedMatMul(qm) => {
+                let dims = qm.extract_dims(graph)?;
+                let inp_dtype = graph.require_tensor(qm.input)?.dtype;
+                let wt_dtype = graph.require_tensor(qm.weight_q4)?.dtype;
+                let sz_dtype = graph.require_tensor(qm.scale_zero)?.dtype;
+                let out_dtype = graph.require_tensor(qm.output)?.dtype;
+                let sz_planes = if wt_dtype == DType::UInt4Asym { 2 } else { 1 };
+
+                let (tm, tn, tk) = find_quantized_matmul_3d_tile(
+                    dims.batch,
+                    dims.m,
+                    dims.n,
+                    dims.k,
+                    qm.group_size,
+                    inp_dtype,
+                    wt_dtype,
+                    sz_dtype,
+                    sz_planes,
+                    out_dtype,
+                    config.sram_align_bytes,
+                    per_tile_budget,
+                )?;
+
+                let mut m0 = 0usize;
+                while m0 < dims.m {
+                    let cur_m = (dims.m - m0).min(tm);
+                    let mut n0 = 0usize;
+                    while n0 < dims.n {
+                        let cur_n = (dims.n - n0).min(tn);
+                        let mut k0 = 0usize;
+                        while k0 < dims.k {
+                            let cur_k = (dims.k - k0).min(tk);
+                            let is_first_k = k0 == 0;
+                            let is_last_k = k0 + cur_k == dims.k;
+
+                            let (lifetimes, dma_in, dma_out, accum_buf_id) =
+                                build_quantized_matmul_tile_lifetimes(
+                                    &node.name,
+                                    node.id,
+                                    qm.input,
+                                    qm.weight_q4,
+                                    qm.scale_zero,
+                                    qm.output,
+                                    dims.batch,
+                                    cur_m,
+                                    cur_n,
+                                    cur_k,
+                                    qm.group_size,
+                                    dims.k,
+                                    inp_dtype,
+                                    wt_dtype,
+                                    sz_dtype,
+                                    sz_planes,
+                                    out_dtype,
+                                    is_last_k,
+                                    config.sram_align_bytes,
+                                )?;
+
+                            let packed = pack_lifetimes_pinned(
+                                &lifetimes,
+                                config.sram_align_bytes,
+                                per_tile_budget,
+                                Some(accum_buf_id),
+                            )?;
+
+                            total_naive_sum =
+                                total_naive_sum.saturating_add(packed.naive_sum_bytes);
+                            tiles.push(ScheduledTile {
+                                tile_index: next_tile_index,
+                                op_start: op_idx,
+                                op_end: op_idx + 1,
+                                m_range: TileRange::new(m0, cur_m),
+                                n_range: TileRange::new(n0, cur_n),
+                                k_range: TileRange::new(k0, cur_k),
+                                accumulate_partial: !is_first_k,
+                                sram_bank_base_offset: 0,
+                                peak_sram_bytes: packed.peak_sram_bytes,
+                                dma_in_bytes: dma_in,
+                                dma_out_bytes: dma_out,
+                                sram_allocations: packed.allocations,
+                            });
+                            next_tile_index += 1;
+                            k0 += cur_k;
+                        }
+                        n0 += cur_n;
+                    }
+                    m0 += cur_m;
+                }
             }
         }
     }
@@ -2905,6 +3185,464 @@ fn emit_depthwise_conv1d_channel_tiles(
     }
 
     Ok(())
+}
+
+fn shrink_dim_multiple(d: usize, step: usize) -> usize {
+    if d <= step {
+        return step;
+    }
+    let half = d / 2;
+    let snapped = (half / step) * step;
+    if snapped >= step && snapped < d {
+        snapped
+    } else {
+        d - step
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flash_attention_tile_peak_bytes(
+    batch: usize,
+    h_g: usize,
+    h_kv_g: usize,
+    b_r: usize,
+    b_c: usize,
+    d_head: usize,
+    q_dtype: DType,
+    kv_dtype: DType,
+    out_dtype: DType,
+    align_bytes: usize,
+) -> Option<usize> {
+    let q_bytes = TensorShape::nchw(batch, h_g, b_r, d_head).ane_padded_bytes(q_dtype)?;
+    let k_bytes = TensorShape::nchw(batch, h_kv_g, b_c, d_head).ane_padded_bytes(kv_dtype)?;
+    let v_bytes = k_bytes;
+    let o_bytes = TensorShape::nchw(batch, h_g, b_r, d_head).ane_padded_bytes(out_dtype)?;
+    let bh_g = batch.checked_mul(h_g)?;
+    let sc = flash_attention_scratch_layout(bh_g, b_r, b_c, d_head)?;
+
+    checked_align_up(q_bytes, align_bytes)?
+        .checked_add(checked_align_up(k_bytes, align_bytes)?)?
+        .checked_add(checked_align_up(v_bytes, align_bytes)?)?
+        .checked_add(checked_align_up(o_bytes, align_bytes)?)?
+        .checked_add(checked_align_up(sc.total_bytes, align_bytes)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_flash_attention_tile(
+    batch: usize,
+    h_q: usize,
+    h_kv: usize,
+    s_q: usize,
+    s_kv: usize,
+    d_head: usize,
+    q_dtype: DType,
+    kv_dtype: DType,
+    out_dtype: DType,
+    align_bytes: usize,
+    budget: usize,
+) -> Result<(usize, usize, usize), ScheduleError> {
+    let gqa_ratio = h_q / h_kv;
+    // Roofline-optimal defaults (B_r=256, B_c=128) hide 100% of K/V DMA behind FP16 MAC compute
+    // on Apple M2 H14G (B_r * gqa_ratio >= 158) while keeping Whisper-v3-turbo at ~5.66 MiB/bank.
+    let mut kv_h_tiles = h_kv;
+    let mut b_r = s_q.clamp(1, 256);
+    let mut b_c = s_kv.clamp(1, 128);
+
+    for _ in 0..96 {
+        let h_g = kv_h_tiles.saturating_mul(gqa_ratio);
+        if let Some(peak) = flash_attention_tile_peak_bytes(
+            batch, h_g, kv_h_tiles, b_r, b_c, d_head, q_dtype, kv_dtype, out_dtype, align_bytes,
+        ) && peak <= budget
+        {
+            return Ok((h_g, b_r, b_c));
+        }
+
+        // Prefer shrinking B_c first (cuts S_tile linearly while preserving Q_tile reuse),
+        // then B_r, then head-group count kv_h_tiles.
+        if b_c > 16 && b_c >= b_r / 2 {
+            b_c = shrink_dim(b_c);
+        } else if b_r > 16 {
+            b_r = shrink_dim(b_r);
+        } else if kv_h_tiles > 1 {
+            kv_h_tiles = shrink_dim(kv_h_tiles);
+        } else if b_c > 1 && b_c >= b_r {
+            b_c = shrink_dim(b_c);
+        } else if b_r > 1 {
+            b_r = shrink_dim(b_r);
+        } else if b_c > 1 {
+            b_c = shrink_dim(b_c);
+        } else {
+            break;
+        }
+    }
+
+    let min_req = flash_attention_tile_peak_bytes(
+        batch,
+        gqa_ratio,
+        1,
+        1,
+        1,
+        d_head,
+        q_dtype,
+        kv_dtype,
+        out_dtype,
+        align_bytes,
+    )
+    .unwrap_or(usize::MAX);
+    Err(ScheduleError::SramBudgetExceeded {
+        required_bytes: min_req,
+        budget_bytes: budget,
+        hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flash_attention_tile_lifetimes(
+    op_name: &str,
+    node_id: NodeId,
+    q_id: TensorId,
+    k_id: TensorId,
+    v_id: TensorId,
+    out_id: TensorId,
+    batch: usize,
+    cur_hg: usize,
+    cur_hkv: usize,
+    cur_br: usize,
+    cur_bc: usize,
+    tile_bc: usize,
+    d_head: usize,
+    q_dtype: DType,
+    kv_dtype: DType,
+    out_dtype: DType,
+    k_kind: BufferKind,
+    v_kind: BufferKind,
+    is_first_kv: bool,
+    is_last_kv: bool,
+    align_bytes: usize,
+) -> Result<(Vec<BufferLifetime>, usize, usize, u32), ScheduleError> {
+    let q_raw = TensorShape::nchw(batch, cur_hg, cur_br, d_head)
+        .ane_padded_bytes(q_dtype)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn q_tile"))?;
+    let k_raw = TensorShape::nchw(batch, cur_hkv, cur_bc, d_head)
+        .ane_padded_bytes(kv_dtype)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn k_tile"))?;
+    let v_raw = k_raw;
+    let o_raw = TensorShape::nchw(batch, cur_hg, cur_br, d_head)
+        .ane_padded_bytes(out_dtype)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn o_tile"))?;
+
+    let bh_g = batch
+        .checked_mul(cur_hg)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn bh_g"))?;
+    // Size scratch using constant `tile_bc` across all KV tiles of `(q0, h0)` so
+    // `O_acc | m_i | l_i | S_tile` never shifts or shrinks on tail KV tiles.
+    let sc_layout = flash_attention_scratch_layout(bh_g, cur_br, tile_bc, d_head)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn scratch"))?;
+    let sc_raw = sc_layout.total_bytes;
+
+    let q_aligned = checked_align_up(q_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn q_tile aligned"))?;
+    let k_aligned = checked_align_up(k_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn k_tile aligned"))?;
+    let v_aligned = checked_align_up(v_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn v_tile aligned"))?;
+    let o_aligned = checked_align_up(o_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn o_tile aligned"))?;
+    let sc_aligned = checked_align_up(sc_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("flash_attn scratch aligned"))?;
+
+    let lifetimes = vec![
+        BufferLifetime {
+            buffer_id: 0,
+            tensor_id: Some(q_id),
+            owner_node: None,
+            name: format!("{op_name}_q_tile"),
+            kind: BufferKind::GraphInput,
+            raw_bytes: q_raw,
+            aligned_bytes: q_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 1,
+            tensor_id: Some(k_id),
+            owner_node: None,
+            name: format!("{op_name}_k_tile"),
+            kind: k_kind,
+            raw_bytes: k_raw,
+            aligned_bytes: k_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 2,
+            tensor_id: Some(out_id),
+            owner_node: None,
+            name: format!("{op_name}_o_tile"),
+            kind: BufferKind::GraphOutput,
+            raw_bytes: o_raw,
+            aligned_bytes: o_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 3,
+            tensor_id: Some(v_id),
+            owner_node: None,
+            name: format!("{op_name}_v_tile"),
+            kind: v_kind,
+            raw_bytes: v_raw,
+            aligned_bytes: v_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 4,
+            tensor_id: None,
+            owner_node: Some(node_id),
+            name: format!("{op_name}_flash_scratch"),
+            kind: BufferKind::OpScratch,
+            raw_bytes: sc_raw,
+            aligned_bytes: sc_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+    ];
+
+    let dma_in = if is_first_kv {
+        q_raw.saturating_add(k_raw).saturating_add(v_raw)
+    } else {
+        k_raw.saturating_add(v_raw)
+    };
+    let dma_out = if is_last_kv { o_raw } else { 0 };
+    Ok((lifetimes, dma_in, dma_out, 4))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantized_matmul_tile_peak_bytes(
+    batch: usize,
+    tm: usize,
+    tn: usize,
+    tk: usize,
+    group_size: QuantGroupSize,
+    total_k: usize,
+    inp_dtype: DType,
+    wt_dtype: DType,
+    sz_dtype: DType,
+    sz_planes: usize,
+    out_dtype: DType,
+    align_bytes: usize,
+) -> Option<usize> {
+    let inp_bytes = TensorShape::nchw(batch, 1, tm, tk).ane_padded_bytes(inp_dtype)?;
+    let wt_bytes = TensorShape::nchw(1, 1, tn, tk).ane_padded_bytes(wt_dtype)?;
+    let k_groups = match group_size {
+        QuantGroupSize::PerChannel => 1,
+        _ => tk / group_size.resolve(total_k).max(1),
+    };
+    let sz_bytes = TensorShape::nchw(1, k_groups.max(1), sz_planes, tn).ane_padded_bytes(sz_dtype)?;
+    let out_bytes = TensorShape::nchw(batch, 1, tm, tn).ane_padded_bytes(out_dtype)?;
+    let accum_bytes =
+        checked_align_up(batch.checked_mul(tm)?.checked_mul(tn)?.checked_mul(4)?, align_bytes)?;
+
+    checked_align_up(inp_bytes, align_bytes)?
+        .checked_add(checked_align_up(wt_bytes, align_bytes)?)?
+        .checked_add(checked_align_up(sz_bytes, align_bytes)?)?
+        .checked_add(checked_align_up(out_bytes, align_bytes)?)?
+        .checked_add(accum_bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_quantized_matmul_3d_tile(
+    batch: usize,
+    total_m: usize,
+    total_n: usize,
+    total_k: usize,
+    group_size: QuantGroupSize,
+    inp_dtype: DType,
+    wt_dtype: DType,
+    sz_dtype: DType,
+    sz_planes: usize,
+    out_dtype: DType,
+    align_bytes: usize,
+    budget: usize,
+) -> Result<(usize, usize, usize), ScheduleError> {
+    let k_step = match group_size {
+        QuantGroupSize::PerChannel => 2,
+        _ => group_size.resolve(total_k),
+    };
+    let mut tm = total_m;
+    let mut tn = total_n;
+    let mut tk = total_k;
+
+    for _ in 0..96 {
+        if let Some(peak) = quantized_matmul_tile_peak_bytes(
+            batch, tm, tn, tk, group_size, total_k, inp_dtype, wt_dtype, sz_dtype, sz_planes,
+            out_dtype, align_bytes,
+        ) && peak <= budget
+        {
+            return Ok((tm, tn, tk));
+        }
+        if tk >= tm && tk >= tn && tk > k_step {
+            tk = shrink_dim_multiple(tk, k_step);
+        } else if tn >= tm && tn > 1 {
+            tn = shrink_dim(tn);
+        } else if tm > 1 {
+            tm = shrink_dim(tm);
+        } else if tk > k_step {
+            tk = shrink_dim_multiple(tk, k_step);
+        } else {
+            break;
+        }
+    }
+
+    let min_req = quantized_matmul_tile_peak_bytes(
+        batch,
+        1,
+        1,
+        k_step,
+        group_size,
+        total_k,
+        inp_dtype,
+        wt_dtype,
+        sz_dtype,
+        sz_planes,
+        out_dtype,
+        align_bytes,
+    )
+    .unwrap_or(usize::MAX);
+    Err(ScheduleError::SramBudgetExceeded {
+        required_bytes: min_req,
+        budget_bytes: budget,
+        hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_quantized_matmul_tile_lifetimes(
+    op_name: &str,
+    node_id: NodeId,
+    input_id: TensorId,
+    weight_q4_id: TensorId,
+    scale_zero_id: TensorId,
+    output_id: TensorId,
+    batch: usize,
+    cur_m: usize,
+    cur_n: usize,
+    cur_k: usize,
+    group_size: QuantGroupSize,
+    total_k: usize,
+    inp_dtype: DType,
+    wt_dtype: DType,
+    sz_dtype: DType,
+    sz_planes: usize,
+    out_dtype: DType,
+    write_output: bool,
+    align_bytes: usize,
+) -> Result<(Vec<BufferLifetime>, usize, usize, u32), ScheduleError> {
+    let k_groups = match group_size {
+        QuantGroupSize::PerChannel => 1,
+        _ => cur_k / group_size.resolve(total_k).max(1),
+    };
+    let inp_raw = TensorShape::nchw(batch, 1, cur_m, cur_k)
+        .ane_padded_bytes(inp_dtype)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile input"))?;
+    let wt_raw = TensorShape::nchw(1, 1, cur_n, cur_k)
+        .ane_padded_bytes(wt_dtype)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile weight_q4"))?;
+    let sz_raw = TensorShape::nchw(1, k_groups.max(1), sz_planes, cur_n)
+        .ane_padded_bytes(sz_dtype)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile scale_zero"))?;
+    let out_raw = TensorShape::nchw(batch, 1, cur_m, cur_n)
+        .ane_padded_bytes(out_dtype)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile output"))?;
+    let acc_raw = batch
+        .checked_mul(cur_m)
+        .and_then(|v| v.checked_mul(cur_n))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(ScheduleError::SizeOverflow("qmm tile fp32_accum"))?;
+
+    let inp_aligned = checked_align_up(inp_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile input aligned"))?;
+    let wt_aligned = checked_align_up(wt_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile weight_q4 aligned"))?;
+    let sz_aligned = checked_align_up(sz_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile scale_zero aligned"))?;
+    let out_aligned = checked_align_up(out_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile output aligned"))?;
+    let acc_aligned = checked_align_up(acc_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("qmm tile accum aligned"))?;
+
+    let lifetimes = vec![
+        BufferLifetime {
+            buffer_id: 0,
+            tensor_id: Some(input_id),
+            owner_node: None,
+            name: format!("{op_name}_in_tile"),
+            kind: BufferKind::GraphInput,
+            raw_bytes: inp_raw,
+            aligned_bytes: inp_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 1,
+            tensor_id: Some(weight_q4_id),
+            owner_node: None,
+            name: format!("{op_name}_wt_q4_tile"),
+            kind: BufferKind::Weight,
+            raw_bytes: wt_raw,
+            aligned_bytes: wt_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 2,
+            tensor_id: Some(output_id),
+            owner_node: None,
+            name: format!("{op_name}_out_tile"),
+            kind: BufferKind::GraphOutput,
+            raw_bytes: out_raw,
+            aligned_bytes: out_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 3,
+            tensor_id: Some(scale_zero_id),
+            owner_node: None,
+            name: format!("{op_name}_scale_zero_tile"),
+            kind: BufferKind::Weight,
+            raw_bytes: sz_raw,
+            aligned_bytes: sz_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+        BufferLifetime {
+            buffer_id: 4,
+            tensor_id: None,
+            owner_node: Some(node_id),
+            name: format!("{op_name}_fp32_accum"),
+            kind: BufferKind::OpScratch,
+            raw_bytes: acc_raw,
+            aligned_bytes: acc_aligned,
+            start_step: 0,
+            end_step: 0,
+            inplace_alias_of: None,
+        },
+    ];
+
+    let dma_in = inp_raw.saturating_add(wt_raw).saturating_add(sz_raw);
+    let dma_out = if write_output { out_raw } else { 0 };
+    Ok((lifetimes, dma_in, dma_out, 4))
 }
 
 // ============================================================================
@@ -3590,5 +4328,169 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn whisper_turbo_flash_attention_schedules_pingpong_within_30mib_and_pins_q_and_scratch() {
+        use crate::h14_ir::AttentionMaskKind;
+
+        // Whisper-large-v3-turbo Encoder self-attention: S=1500, H=20, d=64.
+        // Materialized attention scores would require 172.12 MiB (>5.3x over 32 MiB SRAM).
+        let mut b = H14GraphBuilder::new("whisper_v3_turbo_flash_attn");
+        let q = b
+            .input("q", TensorShape::nchw(1, 20, 1500, 64), DType::Fp16)
+            .unwrap();
+        let k = b
+            .input("k", TensorShape::nchw(1, 20, 1500, 64), DType::Fp16)
+            .unwrap();
+        let v = b
+            .input("v", TensorShape::nchw(1, 20, 1500, 64), DType::Fp16)
+            .unwrap();
+        let o = b
+            .flash_attention(
+                "fa_enc",
+                q,
+                k,
+                v,
+                1.0 / 8.0,
+                AttentionMaskKind::None,
+                0,
+                false,
+                DType::Fp16,
+            )
+            .unwrap();
+        b.mark_output(o).unwrap();
+        let g = b.build().unwrap();
+
+        let mut cfg = SchedulerConfig::m2_h14_safe();
+        cfg.double_buffer_pingpong = true;
+        let sched = schedule_graph(&g, &cfg).expect("schedule whisper FlashAttention-2");
+
+        assert!(sched.fits_within_32mib_zero_vram());
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert_eq!(sched.report.agx_gpu_vram_bytes, 0);
+        // 6 Q-blocks (B_r=256) x 12 KV-blocks (B_c=128) = 72 tiles!
+        assert_eq!(sched.tiles.len(), 72);
+        let max_per_bank_peak = sched
+            .tiles
+            .iter()
+            .map(|t| t.peak_sram_bytes)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_per_bank_peak * 2 <= 12 * 1024 * 1024,
+            "dual-bank Whisper-v3-turbo FlashAttn live working set {} B should stay <= 12 MiB (vs 172 MiB naive)",
+            max_per_bank_peak * 2
+        );
+        assert!(
+            sched.report.peak_sram_bytes <= H14_DEFAULT_SRAM_BUDGET_BYTES,
+            "physical Bank 1 high-water mark {} B must stay <= 30 MiB safe budget",
+            sched.report.peak_sram_bytes
+        );
+
+        // Verify Bank 0 / Bank 1 alternate cleanly across outer Q-blocks while staying constant
+        // across KV-split partial tiles, and both OpScratch + Q_tile stay offset-invariant.
+        let bank1_base = cfg.per_tile_sram_budget();
+        for q_block in 0..6 {
+            let expected_bank = if q_block % 2 == 1 { bank1_base } else { 0 };
+            let first = &sched.tiles[q_block * 12];
+            assert!(!first.accumulate_partial);
+            assert_eq!(first.sram_bank_base_offset, expected_bank);
+            let sc0 = first
+                .sram_allocations
+                .iter()
+                .find(|a| a.kind == BufferKind::OpScratch)
+                .unwrap();
+            let q0 = first
+                .sram_allocations
+                .iter()
+                .find(|a| a.buffer_id == 0)
+                .unwrap();
+            assert_eq!(sc0.sram_offset, 0);
+            assert_eq!(q0.sram_offset, sc0.aligned_bytes);
+
+            for kv_block in 1..12 {
+                let t = &sched.tiles[q_block * 12 + kv_block];
+                assert!(t.accumulate_partial);
+                assert_eq!(t.sram_bank_base_offset, expected_bank);
+                let sc = t
+                    .sram_allocations
+                    .iter()
+                    .find(|a| a.kind == BufferKind::OpScratch)
+                    .unwrap();
+                let qt = t.sram_allocations.iter().find(|a| a.buffer_id == 0).unwrap();
+                assert_eq!((sc.sram_offset, sc.aligned_bytes), (sc0.sram_offset, sc0.aligned_bytes));
+                assert_eq!((qt.sram_offset, qt.aligned_bytes), (q0.sram_offset, q0.aligned_bytes));
+            }
+        }
+    }
+
+    #[test]
+    fn quantized_matmul_w4a16_k_split_preserves_group_alignment_and_3_75x_compression() {
+        // Whisper-large-v3-turbo W_ffn_down [1280, 5120] in Int4Sym G=64 vs FP16.
+        let mut b = H14GraphBuilder::new("whisper_v3_turbo_w4a16_ffn_down");
+        let x = b
+            .input("x", TensorShape::matrix2d(1500, 5120), DType::Fp16)
+            .unwrap();
+        let w_q4 = b
+            .weight("w_q4", TensorShape::matrix2d(1280, 5120), DType::Int4Sym, None)
+            .unwrap();
+        let sz = b
+            .weight("sz", TensorShape::nchw(1, 5120 / 64, 1, 1280), DType::Fp16, None)
+            .unwrap();
+        let y = b
+            .quantized_matmul(
+                "ffn_down",
+                x,
+                w_q4,
+                sz,
+                None,
+                QuantGroupSize::G64,
+                true,
+                1.0,
+                1.0,
+                DType::Fp16,
+            )
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+
+        // Check exact 3.75x weight storage compression: FP16 = 13,107,200 B; W4A16 = 3,276,800 + 204,800 = 3,481,600 B.
+        let fp16_wt = TensorShape::matrix2d(1280, 5120)
+            .ane_padded_bytes(DType::Fp16)
+            .unwrap();
+        let w4_wt = g.require_tensor(w_q4).unwrap().sram_bytes().unwrap();
+        let sz_bytes = g.require_tensor(sz).unwrap().sram_bytes().unwrap();
+        assert_eq!(fp16_wt, 13_107_200);
+        assert_eq!(w4_wt + sz_bytes, 3_481_600);
+
+        // Under 8 MiB PingPong (4 MiB/bank), 3.32 MiB W4A16 weight fits whole via FusedSpatial(H)
+        // (impossible for 12.5 MiB FP16 weights!).
+        let mut mid_cfg = SchedulerConfig::with_sram_budget(8 * 1024 * 1024);
+        mid_cfg.double_buffer_pingpong = true;
+        let mid_sched = schedule_graph(&g, &mid_cfg).expect("schedule W4A16 FusedSpatial");
+        assert!(mid_sched.fits_within_32mib_zero_vram());
+        assert_eq!(mid_sched.strategy, TileStrategy::FusedSpatial(TensorAxis::H));
+
+        // Under 4 MiB PingPong (2 MiB/bank < 3.32 MiB weight), scheduler falls back to PerOp3d K-split.
+        let mut cfg = SchedulerConfig::with_sram_budget(4 * 1024 * 1024);
+        cfg.double_buffer_pingpong = true;
+        let sched = schedule_graph(&g, &cfg).expect("schedule W4A16 K-split PingPong");
+        assert!(sched.fits_within_32mib_zero_vram());
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(sched.tiles.len() >= 4);
+        assert!(sched.tiles.iter().any(|t| t.accumulate_partial));
+
+        // Every K-tile must respect exact group_size=64 boundaries and pin fp32_accum at offset 0.
+        for t in &sched.tiles {
+            assert_eq!(t.k_range.start % 64, 0);
+            assert_eq!(t.k_range.len % 64, 0);
+            let acc = t
+                .sram_allocations
+                .iter()
+                .find(|a| a.kind == BufferKind::OpScratch)
+                .unwrap();
+            assert_eq!(acc.sram_offset, 0);
+        }
     }
 }

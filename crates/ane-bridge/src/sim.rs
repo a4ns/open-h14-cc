@@ -30,10 +30,13 @@ use ane_abi::{H14_SRAM_BYTES, M2_PAGE_SIZE};
 
 use crate::h14_ir::{
     ActivationApprox, ActivationKind, ActivationOp, DType, DepthwiseConv1dOp, EvalPrecision,
-    H14_PEAK_FP16_TFLOPS, H14_SRAM_ALIGN_BYTES, H14Graph, H14GraphBuilder, H14Op, IrError,
-    LayerNormOp, MatMulConv1x1Op, MatMulForm, MemoryRole, NodeId, OpOpcode, ResidualAddOp,
-    SoftmaxOp, TensorAxis, TensorId, TensorShape, align_up, deterministic_weights_f32,
-    eval_activation_scalar, eval_graph, f16_bits_to_f32, f32_to_f16_bits, quantize_f32_to_f16,
+    FlashAttentionOp, H14_PEAK_FP16_TFLOPS, H14_SRAM_ALIGN_BYTES, H14Graph, H14GraphBuilder, H14Op,
+    IrError, LayerNormOp, MatMulConv1x1Op, MatMulForm, MemoryRole, NodeId, OpOpcode,
+    QuantGroupSize, QuantizedMatMulOp, ResidualAddOp, SoftmaxOp, TensorAxis, TensorId, TensorShape,
+    align_up, deterministic_weights_f32, eval_activation_scalar, eval_graph, f16_bits_to_f32,
+    f32_to_f16_bits, flash_attention_alibi_slope, flash_attention_is_masked,
+    flash_attention_scratch_layout, pack_f32_slice_to_int4_le, quantize_f32_to_f16,
+    unpack_int4_le_to_f32,
 };
 use crate::hwx_emit::{
     DecodedHwx, EmitConfig, H14TaskDescriptor, HWX_NO_ID, HwxError, HwxTensorRecord,
@@ -110,6 +113,7 @@ pub struct H14RooflineModel {
     pub static_active_power_w: f64,
     pub pj_per_fp16_mac: f64,
     pub pj_per_int8_mac: f64,
+    pub pj_per_int4_dequant_mac: f64,
     pub pj_per_elemwise_op: f64,
     pub pj_per_dma_byte: f64,
     pub pj_per_sram_byte: f64,
@@ -131,6 +135,7 @@ impl H14RooflineModel {
             static_active_power_w: 0.25,
             pj_per_fp16_mac: 0.18,
             pj_per_int8_mac: 0.09,
+            pj_per_int4_dequant_mac: 0.20,
             pj_per_elemwise_op: 0.25,
             pj_per_dma_byte: 18.0,
             pj_per_sram_byte: 1.5,
@@ -145,7 +150,10 @@ impl H14RooflineModel {
         let eff_int8_ops_per_us = self.peak_int8_tops * self.compute_efficiency * 1_000_000.0;
         let eff_alu_ops_per_us = (self.peak_fp16_tflops * 0.25) * 1_000_000.0;
 
-        let fp16_compute_us = (metrics.fp16_mac_ops as f64 * 2.0) / eff_fp16_flops_per_us;
+        let fp16_compute_us = ((metrics.fp16_mac_ops.saturating_add(metrics.int4_dequant_mac_ops))
+            as f64
+            * 2.0)
+            / eff_fp16_flops_per_us;
         let int8_compute_us = (metrics.int8_mac_ops as f64 * 2.0) / eff_int8_ops_per_us;
         let alu_compute_us = (metrics.elementwise_ops as f64) / eff_alu_ops_per_us;
         let compute_us = fp16_compute_us + int8_compute_us + alu_compute_us;
@@ -168,6 +176,7 @@ impl H14RooflineModel {
         let total_ops = metrics
             .fp16_mac_ops
             .saturating_mul(2)
+            .saturating_add(metrics.int4_dequant_mac_ops.saturating_mul(2))
             .saturating_add(metrics.int8_mac_ops.saturating_mul(2))
             .saturating_add(metrics.elementwise_ops);
         let operational_intensity_ops_per_byte = if total_dma_bytes == 0 {
@@ -189,6 +198,7 @@ impl H14RooflineModel {
         // Dynamic energy (pJ) from measured MACs, ALU ops, DMA traffic, and SRAM accesses.
         let dynamic_energy_pj = (metrics.fp16_mac_ops as f64) * self.pj_per_fp16_mac
             + (metrics.int8_mac_ops as f64) * self.pj_per_int8_mac
+            + (metrics.int4_dequant_mac_ops as f64) * self.pj_per_int4_dequant_mac
             + (metrics.elementwise_ops as f64) * self.pj_per_elemwise_op
             + (total_dma_bytes as f64) * self.pj_per_dma_byte
             + (total_sram_rw as f64) * self.pj_per_sram_byte;
@@ -236,6 +246,7 @@ impl Default for H14RooflineModel {
 pub struct SimMetricsCounters {
     pub fp16_mac_ops: u64,
     pub int8_mac_ops: u64,
+    pub int4_dequant_mac_ops: u64,
     pub elementwise_ops: u64,
     pub total_dma_in_bytes: u64,
     pub total_dma_out_bytes: u64,
@@ -273,6 +284,7 @@ pub struct SimMetrics {
     pub total_sram_write_bytes: u64,
     pub fp16_mac_ops: u64,
     pub int8_mac_ops: u64,
+    pub int4_dequant_mac_ops: u64,
     pub elementwise_ops: u64,
     pub total_flops: u64,
     pub tile_count: usize,
@@ -614,19 +626,24 @@ impl H14SramModel {
         // Clear padded span so alignment tail bytes remain deterministic zero.
         self.mem[offset..end].fill(0);
 
-        let elem_b = dtype.bytes_per_elem();
         if shape.h == 1 && shape.w == 1 {
-            let c_stride = align_up(shape.c * elem_b, H14_SRAM_ALIGN_BYTES);
+            let row_bytes = dtype
+                .storage_bytes_for_elems(shape.c)
+                .ok_or_else(|| SimError::ShapeMismatch("c row_bytes overflow".to_string()))?;
+            let c_stride = align_up(row_bytes, H14_SRAM_ALIGN_BYTES);
             for n in 0..shape.n {
                 let row_off = offset + n * c_stride;
                 let src_base = n * shape.c;
                 pack_elems_into_sram(
-                    &mut self.mem[row_off..row_off + shape.c * elem_b],
+                    &mut self.mem[row_off..row_off + row_bytes],
                     dtype,
                     &values[src_base..src_base + shape.c],
                 );
             }
         } else {
+            let row_bytes = dtype
+                .storage_bytes_for_elems(shape.w)
+                .ok_or_else(|| SimError::ShapeMismatch("w row_bytes overflow".to_string()))?;
             let row_stride = shape
                 .row_stride_bytes(dtype)
                 .ok_or_else(|| SimError::ShapeMismatch("row_stride overflow".to_string()))?;
@@ -635,7 +652,7 @@ impl H14SramModel {
                 let row_off = offset + r * row_stride;
                 let src_base = r * shape.w;
                 pack_elems_into_sram(
-                    &mut self.mem[row_off..row_off + shape.w * elem_b],
+                    &mut self.mem[row_off..row_off + row_bytes],
                     dtype,
                     &values[src_base..src_base + shape.w],
                 );
@@ -670,21 +687,26 @@ impl H14SramModel {
             self.mem.resize(end, 0);
         }
 
-        let elem_b = dtype.bytes_per_elem();
         let mut out = vec![0.0f32; numel];
 
         if shape.h == 1 && shape.w == 1 {
-            let c_stride = align_up(shape.c * elem_b, H14_SRAM_ALIGN_BYTES);
+            let row_bytes = dtype
+                .storage_bytes_for_elems(shape.c)
+                .ok_or_else(|| SimError::ShapeMismatch("c row_bytes overflow".to_string()))?;
+            let c_stride = align_up(row_bytes, H14_SRAM_ALIGN_BYTES);
             for n in 0..shape.n {
                 let row_off = offset + n * c_stride;
                 let dst_base = n * shape.c;
                 unpack_elems_from_sram(
-                    &self.mem[row_off..row_off + shape.c * elem_b],
+                    &self.mem[row_off..row_off + row_bytes],
                     dtype,
                     &mut out[dst_base..dst_base + shape.c],
                 );
             }
         } else {
+            let row_bytes = dtype
+                .storage_bytes_for_elems(shape.w)
+                .ok_or_else(|| SimError::ShapeMismatch("w row_bytes overflow".to_string()))?;
             let row_stride = shape
                 .row_stride_bytes(dtype)
                 .ok_or_else(|| SimError::ShapeMismatch("row_stride overflow".to_string()))?;
@@ -693,7 +715,7 @@ impl H14SramModel {
                 let row_off = offset + r * row_stride;
                 let dst_base = r * shape.w;
                 unpack_elems_from_sram(
-                    &self.mem[row_off..row_off + shape.w * elem_b],
+                    &self.mem[row_off..row_off + row_bytes],
                     dtype,
                     &mut out[dst_base..dst_base + shape.w],
                 );
@@ -861,6 +883,11 @@ impl H14SramModel {
         }
     }
 
+    fn record_int4_dequant_macs(&mut self, macs: u64) {
+        self.counters.int4_dequant_mac_ops =
+            self.counters.int4_dequant_mac_ops.saturating_add(macs);
+    }
+
     fn record_elemwise(&mut self, ops: u64) {
         self.counters.elementwise_ops = self.counters.elementwise_ops.saturating_add(ops);
     }
@@ -884,6 +911,14 @@ fn pack_elems_into_sram(dst: &mut [u8], dtype: DType, src: &[f32]) {
             for (i, &v) in src.iter().enumerate() {
                 dst[i] = (v.round().clamp(-128.0, 127.0) as i8) as u8;
             }
+        }
+        DType::Int4Sym => {
+            let packed = pack_f32_slice_to_int4_le(src, false);
+            dst[..packed.len()].copy_from_slice(&packed);
+        }
+        DType::UInt4Asym => {
+            let packed = pack_f32_slice_to_int4_le(src, true);
+            dst[..packed.len()].copy_from_slice(&packed);
         }
     }
 }
@@ -911,6 +946,14 @@ fn unpack_elems_from_sram(src: &[u8], dtype: DType, dst: &mut [f32]) {
                 *slot = f32::from(src[i] as i8);
             }
         }
+        DType::Int4Sym => {
+            let unpacked = unpack_int4_le_to_f32(src, dst.len(), false).unwrap_or_default();
+            dst[..unpacked.len()].copy_from_slice(&unpacked);
+        }
+        DType::UInt4Asym => {
+            let unpacked = unpack_int4_le_to_f32(src, dst.len(), true).unwrap_or_default();
+            dst[..unpacked.len()].copy_from_slice(&unpacked);
+        }
     }
 }
 
@@ -920,6 +963,8 @@ fn quantize_for_dtype(value: f32, dtype: DType) -> f32 {
         DType::Fp16 => quantize_f32_to_f16(value),
         DType::Fp32 => value,
         DType::Int8 => value.round().clamp(-128.0, 127.0),
+        DType::Int4Sym => value.round().clamp(-8.0, 7.0),
+        DType::UInt4Asym => value.round().clamp(0.0, 15.0),
     }
 }
 
@@ -964,6 +1009,18 @@ struct TileSramBindings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveAccumKind {
+    MatMulF32,
+    MatMulI32,
+    QuantMatMulF32,
+    FlashAttn {
+        q_phys_offset: usize,
+        q_aligned_bytes: usize,
+        tile_bc: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveKAccum {
     node_id: NodeId,
     m_range: TileRange,
@@ -971,7 +1028,7 @@ struct ActiveKAccum {
     next_k_start: usize,
     phys_sram_offset: usize,
     aligned_bytes: usize,
-    is_int8: bool,
+    kind: ActiveAccumKind,
 }
 
 fn checked_sim_numel(shape: TensorShape, ctx: &str) -> Result<usize, SimError> {
@@ -1078,7 +1135,10 @@ fn graph_tensor_meta_map(graph: &H14Graph) -> BTreeMap<TensorId, TensorMeta> {
 
 fn unpack_hwx_weight_blob(blob: &HwxWeightBlob) -> Result<Vec<f32>, SimError> {
     let n = blob.elem_count as usize;
-    let expected_bytes = n.saturating_mul(blob.dtype.bytes_per_elem());
+    let expected_bytes = blob
+        .dtype
+        .storage_bytes_for_elems(n)
+        .ok_or_else(|| SimError::ShapeMismatch("HWX weight byte length overflow".to_string()))?;
     if blob.data.len() != expected_bytes {
         return Err(SimError::ShapeMismatch(format!(
             "HWX weight blob for TensorId({}) has {} B, expected {expected_bytes} B",
@@ -1089,19 +1149,25 @@ fn unpack_hwx_weight_blob(blob: &HwxWeightBlob) -> Result<Vec<f32>, SimError> {
     let mut out = Vec::with_capacity(n);
     match blob.dtype {
         DType::Fp16 => {
-            for chunk in blob.data.chunks_exact(2) {
-                out.push(f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+            for chunk in blob.data.as_chunks::<2>().0 {
+                out.push(f16_bits_to_f32(u16::from_le_bytes(*chunk)));
             }
         }
         DType::Fp32 => {
-            for chunk in blob.data.chunks_exact(4) {
-                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for chunk in blob.data.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(*chunk));
             }
         }
         DType::Int8 => {
             for &b in &blob.data {
                 out.push(f32::from(b as i8));
             }
+        }
+        DType::Int4Sym => {
+            return Ok(unpack_int4_le_to_f32(&blob.data, n, false)?);
+        }
+        DType::UInt4Asym => {
+            return Ok(unpack_int4_le_to_f32(&blob.data, n, true)?);
         }
     }
     Ok(out)
@@ -1128,6 +1194,7 @@ fn build_sim_metrics(
     let total_flops = counters
         .fp16_mac_ops
         .saturating_mul(2)
+        .saturating_add(counters.int4_dequant_mac_ops.saturating_mul(2))
         .saturating_add(counters.int8_mac_ops.saturating_mul(2))
         .saturating_add(counters.elementwise_ops);
     let roofline = roofline_model.evaluate(&counters);
@@ -1144,6 +1211,7 @@ fn build_sim_metrics(
         total_sram_write_bytes: counters.total_sram_write_bytes,
         fp16_mac_ops: counters.fp16_mac_ops,
         int8_mac_ops: counters.int8_mac_ops,
+        int4_dequant_mac_ops: counters.int4_dequant_mac_ops,
         elementwise_ops: counters.elementwise_ops,
         total_flops,
         tile_count,
@@ -1473,23 +1541,54 @@ pub fn simulate_hwx_with_roofline(
                     align_bytes,
                 )?;
                 let op = td.to_h14_op()?;
-                let td_accum_partial = td.opcode == OpOpcode::MatMulConv1x1
-                    && (td.subop_flags & (1 << 4)) != 0;
+                let td_accum_partial = match td.opcode {
+                    OpOpcode::MatMulConv1x1 => (td.subop_flags & (1 << 4)) != 0,
+                    OpOpcode::QuantizedMatMul => (td.subop_flags & (1 << 6)) != 0,
+                    OpOpcode::FlashAttention => (td.subop_flags & (1 << 3)) == 0,
+                    _ => false,
+                };
                 if td_accum_partial != tile_rec.accumulate_partial {
                     return Err(SimError::UnsupportedSchedule(format!(
                         "HWX TD {} accumulate_partial={} mismatches tile record {}",
                         td.td_index, td_accum_partial, tile_rec.accumulate_partial
                     )));
                 }
-                if let H14Op::MatMulConv1x1(ref mm) = op {
-                    let is_last_k = u64::from(td.tile_k_start) + u64::from(td.tile_k_len)
-                        == u64::from(td.aux_k_or_stride);
-                    if !is_last_k && mm.bias.is_some() {
-                        return Err(SimError::UnsupportedSchedule(format!(
-                            "HWX MatMul TD {} sets has_bias on non-last K-tile",
-                            td.td_index
-                        )));
+                match op {
+                    H14Op::MatMulConv1x1(ref mm) => {
+                        let is_last_k = u64::from(td.tile_k_start) + u64::from(td.tile_k_len)
+                            == u64::from(td.aux_k_or_stride);
+                        if !is_last_k && mm.bias.is_some() {
+                            return Err(SimError::UnsupportedSchedule(format!(
+                                "HWX MatMul TD {} sets has_bias on non-last K-tile",
+                                td.td_index
+                            )));
+                        }
                     }
+                    H14Op::FlashAttention(_) => {
+                        let is_first_kv = (td.subop_flags & (1 << 3)) != 0;
+                        let is_last_kv = (td.subop_flags & (1 << 4)) != 0;
+                        let range_is_first = td.tile_k_start == 0;
+                        let range_is_last = u64::from(td.tile_k_start) + u64::from(td.tile_k_len)
+                            == u64::from(td.aux_k_or_stride);
+                        if is_first_kv != range_is_first || is_last_kv != range_is_last {
+                            return Err(SimError::UnsupportedSchedule(format!(
+                                "HWX FlashAttention TD {} KV-flag mismatch (first={is_first_kv}/{range_is_first}, last={is_last_kv}/{range_is_last})",
+                                td.td_index
+                            )));
+                        }
+                    }
+                    H14Op::QuantizedMatMul(_) => {
+                        let is_last_k = (td.subop_flags & (1 << 7)) != 0;
+                        let range_is_last = u64::from(td.tile_k_start) + u64::from(td.tile_k_len)
+                            == u64::from(td.aux_k_or_stride);
+                        if is_last_k != range_is_last {
+                            return Err(SimError::UnsupportedSchedule(format!(
+                                "HWX QuantizedMatMul TD {} is_last_k flag mismatch ({is_last_k}/{range_is_last})",
+                                td.td_index
+                            )));
+                        }
+                    }
+                    _ => {}
                 }
                 let bindings = TileSramBindings {
                     tile_index: tile_rec.tile_index as usize,
@@ -1607,6 +1706,8 @@ fn execute_hwx_island_tds(
             src1: s1_span.map(|len| (td.src1_sram_offset as usize, len as usize)),
             src2: s2_span.map(|len| (td.src2_sram_offset as usize, len as usize)),
             dst: (td.dst_sram_offset as usize, dst_span as usize),
+            scratch: (td.scratch_sram_bytes > 0)
+                .then_some((td.scratch_sram_offset as usize, td.scratch_sram_bytes as usize)),
         };
         execute_node_in_sram_with_spans(meta_map, &op, td_bindings, tile_index as usize, sram)?;
         output_sram_loc.insert(
@@ -1640,6 +1741,7 @@ struct IslandOpSpans {
     src1: Option<(usize, usize)>,
     src2: Option<(usize, usize)>,
     dst: (usize, usize),
+    scratch: Option<(usize, usize)>,
 }
 
 /// Execute a validated [`H14Graph`] + [`TileSchedule`] with a custom [`H14RooflineModel`].
@@ -1797,14 +1899,17 @@ fn execute_untiled_island(
         }
 
         // 2. Touch op-local scratchpad span if allocated for this node.
-        if let Some(scratch) = tile
+        let scratch_span = if let Some(scratch) = tile
             .sram_allocations
             .iter()
             .find(|a| a.kind == BufferKind::OpScratch && a.owner_node == Some(node.id))
         {
             let phys_off = tile_phys_offset(tile, scratch)?;
             sram.touch_scratch(phys_off, scratch.aligned_bytes)?;
-        }
+            Some((phys_off, scratch.aligned_bytes))
+        } else {
+            None
+        };
 
         // 3. Execute op reading operands strictly from H14 SRAM and writing output to H14 SRAM.
         let require_span = |tid: TensorId| -> Result<(usize, usize), SimError> {
@@ -1826,6 +1931,7 @@ fn execute_untiled_island(
                     None => None,
                 },
                 dst: require_span(m.output)?,
+                scratch: scratch_span,
             },
             H14Op::LayerNorm(ln) => IslandOpSpans {
                 src0: require_span(ln.input)?,
@@ -1838,24 +1944,28 @@ fn execute_untiled_island(
                     None => None,
                 },
                 dst: require_span(ln.output)?,
+                scratch: scratch_span,
             },
             H14Op::Activation(act) => IslandOpSpans {
                 src0: require_span(act.input)?,
                 src1: None,
                 src2: None,
                 dst: require_span(act.output)?,
+                scratch: scratch_span,
             },
             H14Op::Softmax(sm) => IslandOpSpans {
                 src0: require_span(sm.input)?,
                 src1: None,
                 src2: None,
                 dst: require_span(sm.output)?,
+                scratch: scratch_span,
             },
             H14Op::ResidualAdd(add) => IslandOpSpans {
                 src0: require_span(add.lhs)?,
                 src1: Some(require_span(add.rhs)?),
                 src2: None,
                 dst: require_span(add.output)?,
+                scratch: scratch_span,
             },
             H14Op::DepthwiseConv1d(dw) => IslandOpSpans {
                 src0: require_span(dw.input)?,
@@ -1865,6 +1975,21 @@ fn execute_untiled_island(
                     None => None,
                 },
                 dst: require_span(dw.output)?,
+                scratch: scratch_span,
+            },
+            H14Op::FlashAttention(fa) => IslandOpSpans {
+                src0: require_span(fa.q)?,
+                src1: Some(require_span(fa.k)?),
+                src2: Some(require_span(fa.v)?),
+                dst: require_span(fa.output)?,
+                scratch: scratch_span,
+            },
+            H14Op::QuantizedMatMul(qm) => IslandOpSpans {
+                src0: require_span(qm.input)?,
+                src1: Some(require_span(qm.weight_q4)?),
+                src2: Some(require_span(qm.scale_zero)?),
+                dst: require_span(qm.output)?,
+                scratch: scratch_span,
             },
         };
         execute_node_in_sram_with_spans(&meta_map, &node.op, spans, tile.tile_index, sram)?;
@@ -2058,6 +2183,69 @@ fn execute_node_in_sram_with_spans(
             let is_int8 = inp_d.dtype == DType::Int8 && wt_d.dtype == DType::Int8;
             sram.record_macs(is_int8, macs);
             sram.record_elemwise(elemwise);
+            sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
+        }
+        H14Op::FlashAttention(fa) => {
+            let q_d = require_meta(fa.q)?;
+            let k_d = require_meta(fa.k)?;
+            let v_d = require_meta(fa.v)?;
+            let out_d = require_meta(fa.output)?;
+            let (k_off, k_len) = spans.src1.ok_or(SimError::MissingAllocation {
+                tile_index,
+                tensor_id: fa.k,
+            })?;
+            let (v_off, v_len) = spans.src2.ok_or(SimError::MissingAllocation {
+                tile_index,
+                tensor_id: fa.v,
+            })?;
+            let q_sram = sram.read_tensor(spans.src0.0, spans.src0.1, q_d.shape, q_d.dtype)?;
+            let k_sram = sram.read_tensor(k_off, k_len, k_d.shape, k_d.dtype)?;
+            let v_sram = sram.read_tensor(v_off, v_len, v_d.shape, v_d.dtype)?;
+            let (out_vals, macs, elemwise) = compute_flash_attention_h14(
+                fa,
+                q_d.shape,
+                q_d.dtype,
+                &q_sram,
+                k_d.shape,
+                &k_sram,
+                &v_sram,
+                out_d.dtype,
+                spans.scratch,
+                sram,
+            )?;
+            sram.record_macs(false, macs);
+            sram.record_elemwise(elemwise);
+            sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
+        }
+        H14Op::QuantizedMatMul(qm) => {
+            let inp_d = require_meta(qm.input)?;
+            let wt_d = require_meta(qm.weight_q4)?;
+            let sz_d = require_meta(qm.scale_zero)?;
+            let out_d = require_meta(qm.output)?;
+            let (w_off, w_len) = spans.src1.ok_or(SimError::MissingAllocation {
+                tile_index,
+                tensor_id: qm.weight_q4,
+            })?;
+            let (sz_off, sz_len) = spans.src2.ok_or(SimError::MissingAllocation {
+                tile_index,
+                tensor_id: qm.scale_zero,
+            })?;
+            let inp_sram = sram.read_tensor(spans.src0.0, spans.src0.1, inp_d.shape, inp_d.dtype)?;
+            let wt_sram = sram.read_tensor(w_off, w_len, wt_d.shape, wt_d.dtype)?;
+            let sz_sram = sram.read_tensor(sz_off, sz_len, sz_d.shape, sz_d.dtype)?;
+            let (out_vals, macs) = compute_quantized_matmul_h14(
+                qm,
+                inp_d.shape,
+                &inp_sram,
+                wt_d.shape,
+                wt_d.dtype,
+                &wt_sram,
+                sz_d.shape,
+                &sz_sram,
+                out_d.shape,
+                out_d.dtype,
+            )?;
+            sram.record_int4_dequant_macs(macs);
             sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
         }
     }
@@ -2304,7 +2492,7 @@ fn execute_per_op_tiled(
                 )
             }
             H14Op::DepthwiseConv1d(dw) => (
-                node.op.clone(),
+                node.op,
                 TileSramBindings {
                     tile_index: tile.tile_index,
                     m_range: tile.m_range,
@@ -2322,7 +2510,7 @@ fn execute_per_op_tiled(
                 },
             ),
             H14Op::LayerNorm(ln) => (
-                node.op.clone(),
+                node.op,
                 TileSramBindings {
                     tile_index: tile.tile_index,
                     m_range: tile.m_range,
@@ -2343,7 +2531,7 @@ fn execute_per_op_tiled(
                 },
             ),
             H14Op::Softmax(sm) => (
-                node.op.clone(),
+                node.op,
                 TileSramBindings {
                     tile_index: tile.tile_index,
                     m_range: tile.m_range,
@@ -2358,7 +2546,7 @@ fn execute_per_op_tiled(
                 },
             ),
             H14Op::Activation(act) => (
-                node.op.clone(),
+                node.op,
                 TileSramBindings {
                     tile_index: tile.tile_index,
                     m_range: tile.m_range,
@@ -2373,7 +2561,7 @@ fn execute_per_op_tiled(
                 },
             ),
             H14Op::ResidualAdd(add) => (
-                node.op.clone(),
+                node.op,
                 TileSramBindings {
                     tile_index: tile.tile_index,
                     m_range: tile.m_range,
@@ -2384,6 +2572,36 @@ fn execute_per_op_tiled(
                     src1: Some(resolve_alloc(OperandSlot::Src1, add.rhs)?),
                     src2: None,
                     dst: resolve_alloc(OperandSlot::Dst, add.output)?,
+                    scratch: scratch_span,
+                },
+            ),
+            H14Op::FlashAttention(fa) => (
+                node.op,
+                TileSramBindings {
+                    tile_index: tile.tile_index,
+                    m_range: tile.m_range,
+                    n_range: tile.n_range,
+                    k_range: tile.k_range,
+                    accumulate_partial: tile.accumulate_partial,
+                    src0: resolve_alloc(OperandSlot::Src0, fa.q)?,
+                    src1: Some(resolve_alloc(OperandSlot::Src1, fa.k)?),
+                    src2: Some(resolve_alloc(OperandSlot::Src2, fa.v)?),
+                    dst: resolve_alloc(OperandSlot::Dst, fa.output)?,
+                    scratch: scratch_span,
+                },
+            ),
+            H14Op::QuantizedMatMul(qm) => (
+                node.op,
+                TileSramBindings {
+                    tile_index: tile.tile_index,
+                    m_range: tile.m_range,
+                    n_range: tile.n_range,
+                    k_range: tile.k_range,
+                    accumulate_partial: tile.accumulate_partial,
+                    src0: resolve_alloc(OperandSlot::Src0, qm.input)?,
+                    src1: Some(resolve_alloc(OperandSlot::Src1, qm.weight_q4)?),
+                    src2: Some(resolve_alloc(OperandSlot::Src2, qm.scale_zero)?),
+                    dst: resolve_alloc(OperandSlot::Dst, qm.output)?,
                     scratch: scratch_span,
                 },
             ),
@@ -2451,6 +2669,24 @@ fn execute_per_op_with_bindings(
         H14Op::ResidualAdd(add) => {
             execute_residual_add_slice_tile(meta_map, add, bindings, host_bo, sram)
         }
+        H14Op::FlashAttention(fa) => execute_flash_attention_3d_tile(
+            meta_map,
+            node_id,
+            fa,
+            bindings,
+            host_bo,
+            active_k_accum,
+            sram,
+        ),
+        H14Op::QuantizedMatMul(qm) => execute_quantized_matmul_3d_tile(
+            meta_map,
+            node_id,
+            qm,
+            bindings,
+            host_bo,
+            active_k_accum,
+            sram,
+        ),
     }
 }
 
@@ -2547,12 +2783,17 @@ fn execute_matmul_3d_tile(
                 bindings.tile_index, prev.next_k_start
             )));
         }
+        let expected_kind = if is_int8 {
+            ActiveAccumKind::MatMulI32
+        } else {
+            ActiveAccumKind::MatMulF32
+        };
         if prev.node_id != node_id
             || prev.m_range != bindings.m_range
             || prev.n_range != bindings.n_range
             || prev.phys_sram_offset != acc_off
             || prev.aligned_bytes != acc_bytes
-            || prev.is_int8 != is_int8
+            || prev.kind != expected_kind
         {
             return Err(SimError::UnsupportedSchedule(format!(
                 "tile {} K-split accumulator shifted SRAM span from ({:#x}, {} B) to ({:#x}, {} B)",
@@ -2803,7 +3044,11 @@ fn execute_matmul_3d_tile(
             next_k_start: k_end,
             phys_sram_offset: acc_off,
             aligned_bytes: acc_bytes,
-            is_int8,
+            kind: if is_int8 {
+                ActiveAccumKind::MatMulI32
+            } else {
+                ActiveAccumKind::MatMulF32
+            },
         });
         return Ok(());
     }
@@ -2886,6 +3131,879 @@ fn matmul_output_flat_index(
         }
         MatMulForm::MatMul => (bh * out_shape.h + m_idx) * out_shape.w + n_idx,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_flash_attention_3d_tile(
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
+    node_id: NodeId,
+    op: &FlashAttentionOp,
+    bindings: &TileSramBindings,
+    host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
+    active_k_accum: &mut Option<ActiveKAccum>,
+    sram: &mut H14SramModel,
+) -> Result<(), SimError> {
+    let q_d = meta_map
+        .get(&op.q)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.q))?;
+    let k_d = meta_map
+        .get(&op.k)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.k))?;
+    let v_d = meta_map
+        .get(&op.v)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.v))?;
+    let out_d = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
+
+    let (b_cnt, h_q, s_q, d_head) = (q_d.shape.n, q_d.shape.c, q_d.shape.h, q_d.shape.w);
+    let (h_kv, s_kv) = (k_d.shape.c, k_d.shape.h);
+    if k_d.shape.n != b_cnt
+        || k_d.shape.w != d_head
+        || v_d.shape != k_d.shape
+        || out_d.shape != q_d.shape
+        || h_kv == 0
+        || !h_q.is_multiple_of(h_kv)
+    {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} FlashAttention incompatible shapes Q={:?} K={:?} V={:?} O={:?}",
+            bindings.tile_index,
+            q_d.shape.dims(),
+            k_d.shape.dims(),
+            v_d.shape.dims(),
+            out_d.shape.dims()
+        )));
+    }
+    let gqa_ratio = h_q / h_kv;
+
+    let (q0, cur_br) = (bindings.m_range.start, bindings.m_range.len);
+    let (h0, cur_hg) = (bindings.n_range.start, bindings.n_range.len);
+    let (kv0, cur_bc) = (bindings.k_range.start, bindings.k_range.len);
+    let _q_end = checked_tile_range(q0, cur_br, s_q, bindings.tile_index, "flash_q")?;
+    let _h_end = checked_tile_range(h0, cur_hg, h_q, bindings.tile_index, "flash_h")?;
+    let kv_end = checked_tile_range(kv0, cur_bc, s_kv, bindings.tile_index, "flash_kv")?;
+    if !h0.is_multiple_of(gqa_ratio) || !cur_hg.is_multiple_of(gqa_ratio) {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} FlashAttention head range {h0}..{} not aligned to gqa_ratio={gqa_ratio}",
+            bindings.tile_index,
+            h0 + cur_hg
+        )));
+    }
+    let cur_hkv = cur_hg / gqa_ratio;
+    let hkv0 = h0 / gqa_ratio;
+    let is_last_kv = kv_end == s_kv;
+
+    let (k_off, k_bytes) = bindings.src1.ok_or(SimError::MissingAllocation {
+        tile_index: bindings.tile_index,
+        tensor_id: op.k,
+    })?;
+    let (v_off, v_bytes) = bindings.src2.ok_or(SimError::MissingAllocation {
+        tile_index: bindings.tile_index,
+        tensor_id: op.v,
+    })?;
+    let (sc_off, sc_bytes) = bindings.scratch.ok_or_else(|| {
+        SimError::UnsupportedSchedule(format!(
+            "tile {} FlashAttention missing SRAM online-softmax scratchpad",
+            bindings.tile_index
+        ))
+    })?;
+
+    let tile_bc = if bindings.accumulate_partial {
+        let prev = active_k_accum.ok_or_else(|| {
+            SimError::UnsupportedSchedule(format!(
+                "tile {} FlashAttention set accumulate_partial without active KV accumulator",
+                bindings.tile_index
+            ))
+        })?;
+        if prev.next_k_start != kv0 {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} FlashAttention KV-split starts at kv0={kv0}, expected contiguous {}",
+                bindings.tile_index, prev.next_k_start
+            )));
+        }
+        let ActiveAccumKind::FlashAttn {
+            q_phys_offset,
+            q_aligned_bytes,
+            tile_bc,
+        } = prev.kind
+        else {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} FlashAttention active accumulator kind mismatch",
+                bindings.tile_index
+            )));
+        };
+        if prev.node_id != node_id
+            || prev.m_range != bindings.m_range
+            || prev.n_range != bindings.n_range
+            || prev.phys_sram_offset != sc_off
+            || prev.aligned_bytes != sc_bytes
+            || q_phys_offset != bindings.src0.0
+            || q_aligned_bytes != bindings.src0.1
+        {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} FlashAttention persistent Q_tile or scratch shifted in SRAM",
+                bindings.tile_index
+            )));
+        }
+        if cur_bc > tile_bc {
+            return Err(SimError::ShapeMismatch(format!(
+                "tile {} FlashAttention tail cur_bc={cur_bc} exceeds pinned tile_bc={tile_bc}",
+                bindings.tile_index
+            )));
+        }
+        tile_bc
+    } else {
+        if kv0 != 0 {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} non-partial FlashAttention KV-slice must start at kv0=0, got kv0={kv0}",
+                bindings.tile_index
+            )));
+        }
+        cur_bc
+    };
+
+    let bh_g = b_cnt
+        .checked_mul(cur_hg)
+        .ok_or_else(|| SimError::ShapeMismatch("flash_attn bh_g overflow".to_string()))?;
+    let layout = flash_attention_scratch_layout(bh_g, cur_br, tile_bc, d_head).ok_or_else(|| {
+        SimError::ShapeMismatch("flash_attention_scratch_layout overflow".to_string())
+    })?;
+    if sc_bytes < layout.total_bytes {
+        return Err(SimError::SramOutOfBounds {
+            offset: sc_off,
+            len: layout.total_bytes,
+            capacity: sc_bytes,
+        });
+    }
+
+    let q_tile_shape = TensorShape::nchw(b_cnt, cur_hg, cur_br, d_head);
+    let kv_tile_shape = TensorShape::nchw(b_cnt, cur_hkv, cur_bc, d_head);
+
+    // DMA-load Q_tile ONLY on kv0 == 0; on subsequent KV tiles Q_tile stays pinned in SRAM!
+    if !bindings.accumulate_partial {
+        let q_full = host_bo
+            .get(&op.q)
+            .ok_or(SimError::MissingTensorData(op.q))?;
+        let expected_q = checked_sim_numel(q_d.shape, "flash_attn Q")?;
+        if q_full.len() != expected_q {
+            return Err(SimError::ShapeMismatch(format!(
+                "tile {} FlashAttention Q len {} != expected {expected_q}",
+                bindings.tile_index,
+                q_full.len()
+            )));
+        }
+        let q_tile_elems = checked_sim_numel(q_tile_shape, "flash_attn Q_tile")?;
+        let mut q_tile = vec![0.0f32; q_tile_elems];
+        for b in 0..b_cnt {
+            for hi in 0..cur_hg {
+                let hq = h0 + hi;
+                for qi in 0..cur_br {
+                    let src_base = ((b * h_q + hq) * s_q + (q0 + qi)) * d_head;
+                    let dst_base = ((b * cur_hg + hi) * cur_br + qi) * d_head;
+                    q_tile[dst_base..dst_base + d_head]
+                        .copy_from_slice(&q_full[src_base..src_base + d_head]);
+                }
+            }
+        }
+        sram.dma_load_tensor(
+            bindings.src0.0,
+            bindings.src0.1,
+            q_tile_shape,
+            q_d.dtype,
+            &q_tile,
+        )?;
+    }
+
+    // DMA-load K_tile and V_tile for the current KV block.
+    let k_full = host_bo
+        .get(&op.k)
+        .ok_or(SimError::MissingTensorData(op.k))?;
+    let v_full = host_bo
+        .get(&op.v)
+        .ok_or(SimError::MissingTensorData(op.v))?;
+    let expected_kv = checked_sim_numel(k_d.shape, "flash_attn KV")?;
+    if k_full.len() != expected_kv || v_full.len() != expected_kv {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} FlashAttention KV len mismatch (K={}, V={}, expected={expected_kv})",
+            bindings.tile_index,
+            k_full.len(),
+            v_full.len()
+        )));
+    }
+    let kv_tile_elems = checked_sim_numel(kv_tile_shape, "flash_attn KV_tile")?;
+    let mut k_tile = vec![0.0f32; kv_tile_elems];
+    let mut v_tile = vec![0.0f32; kv_tile_elems];
+    for b in 0..b_cnt {
+        for hi in 0..cur_hkv {
+            let hkv = hkv0 + hi;
+            for ki in 0..cur_bc {
+                let src_base = ((b * h_kv + hkv) * s_kv + (kv0 + ki)) * d_head;
+                let dst_base = ((b * cur_hkv + hi) * cur_bc + ki) * d_head;
+                k_tile[dst_base..dst_base + d_head]
+                    .copy_from_slice(&k_full[src_base..src_base + d_head]);
+                v_tile[dst_base..dst_base + d_head]
+                    .copy_from_slice(&v_full[src_base..src_base + d_head]);
+            }
+        }
+    }
+    sram.dma_load_tensor(k_off, k_bytes, kv_tile_shape, k_d.dtype, &k_tile)?;
+    sram.dma_load_tensor(v_off, v_bytes, kv_tile_shape, v_d.dtype, &v_tile)?;
+
+    // Read operands and persistent online-softmax accumulators strictly from H14 SRAM AFTER all DMAs.
+    let q_sram = sram.read_tensor(bindings.src0.0, bindings.src0.1, q_tile_shape, q_d.dtype)?;
+    let k_sram = sram.read_tensor(k_off, k_bytes, kv_tile_shape, k_d.dtype)?;
+    let v_sram = sram.read_tensor(v_off, v_bytes, kv_tile_shape, v_d.dtype)?;
+
+    let rows = checked_sim_elem_count(bh_g * cur_br, "flash_attn rows")?;
+    let o_elems = checked_sim_elem_count(rows * d_head, "flash_attn o_acc")?;
+    let s_elems = checked_sim_elem_count(rows * cur_bc, "flash_attn s_tile")?;
+
+    let (mut o_acc, mut m_i, mut l_i) = if bindings.accumulate_partial {
+        (
+            sram.read_scratch_f32(
+                sc_off + layout.off_o_acc,
+                layout.len_o_acc,
+                o_elems,
+            )?,
+            sram.read_scratch_f32(sc_off + layout.off_m, layout.len_m, rows)?,
+            sram.read_scratch_f32(sc_off + layout.off_l, layout.len_l, rows)?,
+        )
+    } else {
+        let init_o = vec![0.0f32; o_elems];
+        let init_m = vec![f32::NEG_INFINITY; rows];
+        let init_l = vec![0.0f32; rows];
+        sram.write_scratch_f32(
+            sc_off + layout.off_o_acc,
+            layout.len_o_acc,
+            &init_o,
+        )?;
+        sram.write_scratch_f32(
+            sc_off + layout.off_m,
+            layout.len_m,
+            &init_m,
+        )?;
+        sram.write_scratch_f32(
+            sc_off + layout.off_l,
+            layout.len_l,
+            &init_l,
+        )?;
+        (init_o, init_m, init_l)
+    };
+
+    let mut s_tile = vec![f32::NEG_INFINITY; s_elems];
+    let quantize_p = q_d.dtype == DType::Fp16;
+
+    // 1. S_tile = Q_tile @ K_tile^T * scale (+ mask + ALiBi), stored inside the S_tile sub-arena.
+    for b in 0..b_cnt {
+        for hi in 0..cur_hg {
+            let hq = h0 + hi;
+            let local_hkv = hi / gqa_ratio;
+            let slope = if op.alibi_slopes {
+                flash_attention_alibi_slope(hq, h_q) as f32
+            } else {
+                0.0
+            };
+            let q_head = (b * cur_hg + hi) * cur_br * d_head;
+            let kv_head = (b * cur_hkv + local_hkv) * cur_bc * d_head;
+            for qi in 0..cur_br {
+                let global_q = q0 + qi;
+                let q_abs = global_q + s_kv.saturating_sub(s_q);
+                let row_idx = (b * cur_hg + hi) * cur_br + qi;
+                for ki in 0..cur_bc {
+                    let global_kv = kv0 + ki;
+                    let slot = row_idx * cur_bc + ki;
+                    if flash_attention_is_masked(
+                        op.mask,
+                        global_q,
+                        global_kv,
+                        s_q,
+                        s_kv,
+                        op.window_or_chunk_size,
+                    ) {
+                        s_tile[slot] = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let mut dot = 0.0f32;
+                    for r in 0..d_head {
+                        dot += q_sram[q_head + qi * d_head + r]
+                            * k_sram[kv_head + ki * d_head + r];
+                    }
+                    let mut logit = dot * op.scale;
+                    if op.alibi_slopes {
+                        logit -= slope * (q_abs.abs_diff(global_kv) as f32);
+                    }
+                    s_tile[slot] = logit;
+                }
+            }
+        }
+    }
+    sram.write_scratch_f32(
+        sc_off + layout.off_s,
+        layout.len_s,
+        &s_tile,
+    )?;
+    let s_sram = sram.read_scratch_f32(
+        sc_off + layout.off_s,
+        layout.len_s,
+        s_elems,
+    )?;
+
+    // 2. Online FlashAttention-2 softmax rescale + P_tilde @ V_tile into FP32 O_acc.
+    for b in 0..b_cnt {
+        for hi in 0..cur_hg {
+            let local_hkv = hi / gqa_ratio;
+            let kv_head = (b * cur_hkv + local_hkv) * cur_bc * d_head;
+            for qi in 0..cur_br {
+                let row_idx = (b * cur_hg + hi) * cur_br + qi;
+                let s_base = row_idx * cur_bc;
+                let o_base = row_idx * d_head;
+
+                let mut m_block = f32::NEG_INFINITY;
+                for &sc in &s_sram[s_base..s_base + cur_bc] {
+                    if sc > m_block {
+                        m_block = sc;
+                    }
+                }
+                let m_prev = m_i[row_idx];
+                let m_new = m_prev.max(m_block);
+                if !m_new.is_finite() {
+                    m_i[row_idx] = f32::NEG_INFINITY;
+                    l_i[row_idx] = 0.0;
+                    continue;
+                }
+                let alpha = if m_prev.is_finite() {
+                    (m_prev - m_new).exp()
+                } else {
+                    0.0f32
+                };
+                let mut l_new = l_i[row_idx] * alpha;
+                if alpha != 1.0 {
+                    for slot in &mut o_acc[o_base..o_base + d_head] {
+                        *slot *= alpha;
+                    }
+                }
+                for ki in 0..cur_bc {
+                    let sc = s_sram[s_base + ki];
+                    if !sc.is_finite() {
+                        continue;
+                    }
+                    let p_raw = (sc - m_new).exp();
+                    let p_mat = if quantize_p {
+                        quantize_f32_to_f16(p_raw)
+                    } else {
+                        p_raw
+                    };
+                    l_new += p_mat;
+                    if p_mat != 0.0 {
+                        let v_row = kv_head + ki * d_head;
+                        for r in 0..d_head {
+                            o_acc[o_base + r] += p_mat * v_sram[v_row + r];
+                        }
+                    }
+                }
+                m_i[row_idx] = m_new;
+                l_i[row_idx] = l_new;
+            }
+        }
+    }
+
+    // Record accurate FlashAttention-2 tile MACs (Q@K^T + P@V) and online-softmax elemwise ops.
+    let tile_macs = (rows as u64)
+        .saturating_mul(cur_bc as u64)
+        .saturating_mul(d_head as u64)
+        .saturating_mul(2);
+    let tile_elemwise = (rows as u64)
+        .saturating_mul(cur_bc as u64)
+        .saturating_mul(6)
+        .saturating_add((rows as u64).saturating_mul(d_head as u64).saturating_mul(2));
+    sram.record_macs(false, tile_macs);
+    sram.record_elemwise(tile_elemwise);
+
+    // Persist updated (O_acc, m_i, l_i) strictly inside H14SramModel.
+    sram.write_scratch_f32(
+        sc_off + layout.off_o_acc,
+        layout.len_o_acc,
+        &o_acc,
+    )?;
+    sram.write_scratch_f32(sc_off + layout.off_m, layout.len_m, &m_i)?;
+    sram.write_scratch_f32(sc_off + layout.off_l, layout.len_l, &l_i)?;
+
+    if !is_last_kv {
+        *active_k_accum = Some(ActiveKAccum {
+            node_id,
+            m_range: bindings.m_range,
+            n_range: bindings.n_range,
+            next_k_start: kv_end,
+            phys_sram_offset: sc_off,
+            aligned_bytes: sc_bytes,
+            kind: ActiveAccumKind::FlashAttn {
+                q_phys_offset: bindings.src0.0,
+                q_aligned_bytes: bindings.src0.1,
+                tile_bc,
+            },
+        });
+        return Ok(());
+    }
+
+    *active_k_accum = None;
+
+    // Final KV block: normalize O_tile = O_acc / l_i, write to dst SRAM, DMA-store to Host BO.
+    let mut out_tile = vec![0.0f32; o_elems];
+    for (row_idx, &l_val) in l_i.iter().enumerate().take(rows) {
+        let inv_l = if l_val > 0.0 {
+            1.0f32 / l_val
+        } else {
+            0.0f32
+        };
+        let base = row_idx * d_head;
+        for r in 0..d_head {
+            out_tile[base + r] = quantize_for_dtype(o_acc[base + r] * inv_l, out_d.dtype);
+        }
+    }
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        q_tile_shape,
+        out_d.dtype,
+        &out_tile,
+    )?;
+    let dma_out = sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, q_tile_shape, out_d.dtype)?;
+
+    let out_numel = checked_sim_numel(out_d.shape, "flash_attn output")?;
+    let out_full = host_bo
+        .entry(op.output)
+        .or_insert_with(|| vec![0.0f32; out_numel]);
+    if out_full.len() != out_numel {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} FlashAttention output buffer len {} != expected {out_numel}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
+    for b in 0..b_cnt {
+        for hi in 0..cur_hg {
+            let hq = h0 + hi;
+            for qi in 0..cur_br {
+                let src_base = ((b * cur_hg + hi) * cur_br + qi) * d_head;
+                let dst_base = ((b * h_q + hq) * s_q + (q0 + qi)) * d_head;
+                out_full[dst_base..dst_base + d_head]
+                    .copy_from_slice(&dma_out[src_base..src_base + d_head]);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn quantized_matmul_dims_from_meta(
+    op: &QuantizedMatMulOp,
+    inp_shape: TensorShape,
+    wt_shape: TensorShape,
+    wt_dtype: DType,
+    sz_shape: TensorShape,
+    sz_dtype: DType,
+    out_shape: TensorShape,
+) -> Result<(MatMulTileDims, usize, usize), SimError> {
+    if !wt_dtype.is_quantized_int4() {
+        return Err(SimError::ShapeMismatch(format!(
+            "QuantizedMatMul weight_q4 must be Int4Sym or UInt4Asym, got {wt_dtype:?}"
+        )));
+    }
+    if sz_dtype != DType::Fp16 {
+        return Err(SimError::ShapeMismatch(format!(
+            "QuantizedMatMul scale_zero must be Fp16, got {sz_dtype:?}"
+        )));
+    }
+    let dims = match op.form {
+        MatMulForm::Conv1x1 => {
+            let expected_out =
+                TensorShape::nchw(inp_shape.n, wt_shape.n, inp_shape.h, inp_shape.w);
+            if wt_shape.c != inp_shape.c
+                || wt_shape.h != 1
+                || wt_shape.w != 1
+                || out_shape != expected_out
+            {
+                return Err(SimError::ShapeMismatch(
+                    "QuantizedMatMul Conv1x1 incompatible shapes".to_string(),
+                ));
+            }
+            MatMulTileDims {
+                batch: inp_shape.n,
+                m: inp_shape
+                    .h
+                    .checked_mul(inp_shape.w)
+                    .ok_or_else(|| SimError::ShapeMismatch("qmatmul spatial overflow".into()))?,
+                n: wt_shape.n,
+                k: inp_shape.c,
+            }
+        }
+        MatMulForm::MatMul => {
+            let (wt_k, wt_n) = if op.transpose_rhs {
+                (wt_shape.w, wt_shape.h)
+            } else {
+                (wt_shape.h, wt_shape.w)
+            };
+            let expected_out = TensorShape::nchw(inp_shape.n, inp_shape.c, inp_shape.h, wt_n);
+            if wt_shape.n != 1 || wt_shape.c != 1 || wt_k != inp_shape.w || out_shape != expected_out
+            {
+                return Err(SimError::ShapeMismatch(
+                    "QuantizedMatMul MatMul incompatible shapes".to_string(),
+                ));
+            }
+            MatMulTileDims {
+                batch: inp_shape
+                    .n
+                    .checked_mul(inp_shape.c)
+                    .ok_or_else(|| SimError::ShapeMismatch("qmatmul batch overflow".into()))?,
+                m: inp_shape.h,
+                n: wt_n,
+                k: inp_shape.w,
+            }
+        }
+    };
+    let group_elems = op.group_size.resolve(dims.k);
+    if group_elems == 0 || !dims.k.is_multiple_of(group_elems) {
+        return Err(SimError::ShapeMismatch(format!(
+            "QuantizedMatMul K={} not divisible by group_size={group_elems}",
+            dims.k
+        )));
+    }
+    let k_groups = dims.k / group_elems;
+    let sz_planes = if wt_dtype == DType::UInt4Asym { 2 } else { 1 };
+    let expected_sz = TensorShape::nchw(1, k_groups, sz_planes, dims.n);
+    if sz_shape != expected_sz {
+        return Err(SimError::ShapeMismatch(format!(
+            "QuantizedMatMul scale_zero shape {:?} != expected {:?}",
+            sz_shape.dims(),
+            expected_sz.dims()
+        )));
+    }
+    Ok((dims, group_elems, sz_planes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_quantized_matmul_3d_tile(
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
+    node_id: NodeId,
+    op: &QuantizedMatMulOp,
+    bindings: &TileSramBindings,
+    host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
+    active_k_accum: &mut Option<ActiveKAccum>,
+    sram: &mut H14SramModel,
+) -> Result<(), SimError> {
+    let inp_d = meta_map
+        .get(&op.input)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.input))?;
+    let wt_d = meta_map
+        .get(&op.weight_q4)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.weight_q4))?;
+    let sz_d = meta_map
+        .get(&op.scale_zero)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.scale_zero))?;
+    let out_d = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
+
+    let (dims, group_elems, sz_planes) = quantized_matmul_dims_from_meta(
+        op,
+        inp_d.shape,
+        wt_d.shape,
+        wt_d.dtype,
+        sz_d.shape,
+        sz_d.dtype,
+        out_d.shape,
+    )?;
+
+    let (m0, cur_m) = (bindings.m_range.start, bindings.m_range.len);
+    let (n0, cur_n) = (bindings.n_range.start, bindings.n_range.len);
+    let (k0, cur_k) = (bindings.k_range.start, bindings.k_range.len);
+    let _m_end = checked_tile_range(m0, cur_m, dims.m, bindings.tile_index, "qmm_m")?;
+    let _n_end = checked_tile_range(n0, cur_n, dims.n, bindings.tile_index, "qmm_n")?;
+    let k_end = checked_tile_range(k0, cur_k, dims.k, bindings.tile_index, "qmm_k")?;
+    let is_last_k = k_end == dims.k;
+    let asym = wt_d.dtype == DType::UInt4Asym;
+
+    let (g_start, tile_k_groups, local_group_elems) =
+        if op.group_size == QuantGroupSize::PerChannel {
+            (0usize, 1usize, cur_k)
+        } else {
+            if !k0.is_multiple_of(group_elems) || !cur_k.is_multiple_of(group_elems) {
+                return Err(SimError::ShapeMismatch(format!(
+                    "tile {} QuantizedMatMul K-range {k0}..{k_end} not aligned to group_size={group_elems}",
+                    bindings.tile_index
+                )));
+            }
+            (k0 / group_elems, cur_k / group_elems, group_elems)
+        };
+
+    let (wt_off, wt_bytes) = bindings.src1.ok_or(SimError::MissingAllocation {
+        tile_index: bindings.tile_index,
+        tensor_id: op.weight_q4,
+    })?;
+    let (sz_off, sz_bytes) = bindings.src2.ok_or(SimError::MissingAllocation {
+        tile_index: bindings.tile_index,
+        tensor_id: op.scale_zero,
+    })?;
+
+    if bindings.accumulate_partial {
+        let (acc_off, acc_bytes) = bindings.scratch.ok_or_else(|| {
+            SimError::UnsupportedSchedule(format!(
+                "tile {} QuantizedMatMul K-split accumulate_partial missing SRAM accumulator",
+                bindings.tile_index
+            ))
+        })?;
+        let prev = active_k_accum.ok_or_else(|| {
+            SimError::UnsupportedSchedule(format!(
+                "tile {} QuantizedMatMul set accumulate_partial without active K-split accumulator",
+                bindings.tile_index
+            ))
+        })?;
+        if prev.next_k_start != k0 {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} QuantizedMatMul K-split starts at k0={k0}, expected contiguous {}",
+                bindings.tile_index, prev.next_k_start
+            )));
+        }
+        if prev.node_id != node_id
+            || prev.m_range != bindings.m_range
+            || prev.n_range != bindings.n_range
+            || prev.phys_sram_offset != acc_off
+            || prev.aligned_bytes != acc_bytes
+            || prev.kind != ActiveAccumKind::QuantMatMulF32
+        {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} QuantizedMatMul K-split accumulator shifted in SRAM",
+                bindings.tile_index
+            )));
+        }
+    } else if k0 != 0 {
+        return Err(SimError::UnsupportedSchedule(format!(
+            "tile {} non-partial QuantizedMatMul K-slice must start at k0=0, got k0={k0}",
+            bindings.tile_index
+        )));
+    }
+
+    let inp_full = host_bo
+        .get(&op.input)
+        .ok_or(SimError::MissingTensorData(op.input))?;
+    let wt_full = host_bo
+        .get(&op.weight_q4)
+        .ok_or(SimError::MissingTensorData(op.weight_q4))?;
+    let sz_full = host_bo
+        .get(&op.scale_zero)
+        .ok_or(SimError::MissingTensorData(op.scale_zero))?;
+    let expected_inp = checked_sim_numel(inp_d.shape, "qmatmul input")?;
+    let expected_wt = checked_sim_numel(wt_d.shape, "qmatmul weight_q4")?;
+    let expected_sz = checked_sim_numel(sz_d.shape, "qmatmul scale_zero")?;
+    if inp_full.len() != expected_inp
+        || wt_full.len() != expected_wt
+        || sz_full.len() != expected_sz
+    {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} QuantizedMatMul host_bo length mismatch",
+            bindings.tile_index
+        )));
+    }
+
+    let inp_tile_elems = checked_sim_elem_count(dims.batch * cur_m * cur_k, "qmm inp_tile")?;
+    let mut inp_tile = vec![0.0f32; inp_tile_elems];
+    match op.form {
+        MatMulForm::Conv1x1 => {
+            let spatial = inp_d.shape.h * inp_d.shape.w;
+            for b in 0..dims.batch {
+                for mi in 0..cur_m {
+                    let s = m0 + mi;
+                    for ki in 0..cur_k {
+                        let ci = k0 + ki;
+                        inp_tile[(b * cur_m + mi) * cur_k + ki] =
+                            inp_full[(b * dims.k + ci) * spatial + s];
+                    }
+                }
+            }
+        }
+        MatMulForm::MatMul => {
+            for bh in 0..dims.batch {
+                let a_base = bh * dims.m * dims.k;
+                for mi in 0..cur_m {
+                    for ki in 0..cur_k {
+                        inp_tile[(bh * cur_m + mi) * cur_k + ki] =
+                            inp_full[a_base + (m0 + mi) * dims.k + (k0 + ki)];
+                    }
+                }
+            }
+        }
+    }
+
+    let wt_tile_elems = checked_sim_elem_count(cur_n * cur_k, "qmm wt_tile")?;
+    let mut wt_tile = vec![0.0f32; wt_tile_elems];
+    match op.form {
+        MatMulForm::Conv1x1 => {
+            for ni in 0..cur_n {
+                let co = n0 + ni;
+                for ki in 0..cur_k {
+                    wt_tile[ni * cur_k + ki] = wt_full[co * dims.k + (k0 + ki)];
+                }
+            }
+        }
+        MatMulForm::MatMul => {
+            for ni in 0..cur_n {
+                let j = n0 + ni;
+                for ki in 0..cur_k {
+                    let p = k0 + ki;
+                    wt_tile[ni * cur_k + ki] = if op.transpose_rhs {
+                        wt_full[j * dims.k + p]
+                    } else {
+                        wt_full[p * dims.n + j]
+                    };
+                }
+            }
+        }
+    }
+
+    let sz_tile_elems = checked_sim_elem_count(tile_k_groups * sz_planes * cur_n, "qmm sz_tile")?;
+    let mut sz_tile = vec![0.0f32; sz_tile_elems];
+    for lg in 0..tile_k_groups {
+        let g = g_start + lg;
+        for p in 0..sz_planes {
+            for ni in 0..cur_n {
+                sz_tile[(lg * sz_planes + p) * cur_n + ni] =
+                    sz_full[(g * sz_planes + p) * dims.n + (n0 + ni)];
+            }
+        }
+    }
+
+    let inp_tile_shape = TensorShape::nchw(dims.batch, 1, cur_m, cur_k);
+    let wt_tile_shape = TensorShape::nchw(1, 1, cur_n, cur_k);
+    let sz_tile_shape = TensorShape::nchw(1, tile_k_groups, sz_planes, cur_n);
+
+    // DMA-load activations, packed 4-bit weights, and FP16 scale/zero BEFORE reading back from SRAM.
+    sram.dma_load_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        inp_tile_shape,
+        inp_d.dtype,
+        &inp_tile,
+    )?;
+    sram.dma_load_tensor(wt_off, wt_bytes, wt_tile_shape, wt_d.dtype, &wt_tile)?;
+    sram.dma_load_tensor(sz_off, sz_bytes, sz_tile_shape, sz_d.dtype, &sz_tile)?;
+
+    let inp_sram = sram.read_tensor(bindings.src0.0, bindings.src0.1, inp_tile_shape, inp_d.dtype)?;
+    let wt_sram = sram.read_tensor(wt_off, wt_bytes, wt_tile_shape, wt_d.dtype)?;
+    let sz_sram = sram.read_tensor(sz_off, sz_bytes, sz_tile_shape, sz_d.dtype)?;
+
+    let acc_len = checked_sim_elem_count(dims.batch * cur_m * cur_n, "qmm acc_len")?;
+    let mut tile_acc_f32 = if bindings.accumulate_partial {
+        let (acc_off, acc_bytes) = bindings.scratch.expect("checked above");
+        sram.read_scratch_f32(acc_off, acc_bytes, acc_len)?
+    } else {
+        let init = vec![0.0f32; acc_len];
+        if let Some((acc_off, acc_bytes)) = bindings.scratch {
+            sram.write_scratch_f32(acc_off, acc_bytes, &init)?;
+            sram.read_scratch_f32(acc_off, acc_bytes, acc_len)?
+        } else {
+            init
+        }
+    };
+
+    for bh in 0..dims.batch {
+        for mi in 0..cur_m {
+            for ni in 0..cur_n {
+                let acc_slot = (bh * cur_m + mi) * cur_n + ni;
+                let mut sum = tile_acc_f32[acc_slot];
+                for ki in 0..cur_k {
+                    let lg = ki / local_group_elems;
+                    let q = wt_sram[ni * cur_k + ki];
+                    let s = sz_sram[(lg * sz_planes) * cur_n + ni];
+                    let neg_zp_s = if asym {
+                        sz_sram[(lg * 2 + 1) * cur_n + ni]
+                    } else {
+                        0.0f32
+                    };
+                    let w_hat = quantize_f32_to_f16(q * s + neg_zp_s);
+                    let a = inp_sram[(bh * cur_m + mi) * cur_k + ki];
+                    sum += a * w_hat;
+                }
+                tile_acc_f32[acc_slot] = sum;
+            }
+        }
+    }
+
+    let tile_macs = (dims.batch as u64)
+        .saturating_mul(cur_m as u64)
+        .saturating_mul(cur_n as u64)
+        .saturating_mul(cur_k as u64);
+    sram.record_int4_dequant_macs(tile_macs);
+
+    if let Some((acc_off, acc_bytes)) = bindings.scratch {
+        sram.write_scratch_f32(acc_off, acc_bytes, &tile_acc_f32)?;
+    }
+
+    if !is_last_k {
+        let (acc_off, acc_bytes) = bindings.scratch.ok_or_else(|| {
+            SimError::UnsupportedSchedule(format!(
+                "tile {} QuantizedMatMul non-last K-tile missing SRAM accumulator",
+                bindings.tile_index
+            ))
+        })?;
+        *active_k_accum = Some(ActiveKAccum {
+            node_id,
+            m_range: bindings.m_range,
+            n_range: bindings.n_range,
+            next_k_start: k_end,
+            phys_sram_offset: acc_off,
+            aligned_bytes: acc_bytes,
+            kind: ActiveAccumKind::QuantMatMulF32,
+        });
+        return Ok(());
+    }
+
+    *active_k_accum = None;
+
+    let global_scale = op.act_scale * op.weight_global_scale;
+    let out_tile: Vec<f32> = tile_acc_f32
+        .iter()
+        .map(|&sum| quantize_for_dtype(sum * global_scale, out_d.dtype))
+        .collect();
+    let out_tile_shape = TensorShape::nchw(dims.batch, 1, cur_m, cur_n);
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        out_tile_shape,
+        out_d.dtype,
+        &out_tile,
+    )?;
+    let dma_out = sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, out_tile_shape, out_d.dtype)?;
+
+    let out_numel = checked_sim_numel(out_d.shape, "qmatmul output")?;
+    let out_full = host_bo
+        .entry(op.output)
+        .or_insert_with(|| vec![0.0f32; out_numel]);
+    if out_full.len() != out_numel {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} QuantizedMatMul output buffer len {} != expected {out_numel}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
+    for bh in 0..dims.batch {
+        for mi in 0..cur_m {
+            for ni in 0..cur_n {
+                let full_idx =
+                    matmul_output_flat_index(op.form, out_d.shape, bh, m0 + mi, n0 + ni);
+                out_full[full_idx] = dma_out[(bh * cur_m + mi) * cur_n + ni];
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn execute_dwconv1d_channel_tile(
@@ -3905,6 +5023,248 @@ fn compute_residual_add_h14(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_flash_attention_h14(
+    op: &FlashAttentionOp,
+    q_shape: TensorShape,
+    q_dtype: DType,
+    q: &[f32],
+    k_shape: TensorShape,
+    k: &[f32],
+    v: &[f32],
+    out_dtype: DType,
+    scratch: Option<(usize, usize)>,
+    sram: &mut H14SramModel,
+) -> Result<(Vec<f32>, u64, u64), SimError> {
+    let (b_cnt, h_q, s_q, d_head) = (q_shape.n, q_shape.c, q_shape.h, q_shape.w);
+    let (h_kv, s_kv) = (k_shape.c, k_shape.h);
+    if k_shape.n != b_cnt || k_shape.w != d_head || h_kv == 0 || !h_q.is_multiple_of(h_kv) {
+        return Err(SimError::ShapeMismatch(
+            "compute_flash_attention_h14 incompatible shapes".to_string(),
+        ));
+    }
+    let gqa_ratio = h_q / h_kv;
+    let bh = b_cnt * h_q;
+    let rows = bh * s_q;
+    let quantize_p = q_dtype == DType::Fp16;
+
+    let mut s_tile = vec![f32::NEG_INFINITY; rows * s_kv];
+    let mut m_i = vec![f32::NEG_INFINITY; rows];
+    let mut l_i = vec![0.0f32; rows];
+    let mut o_acc = vec![0.0f32; rows * d_head];
+
+    for b in 0..b_cnt {
+        for hq in 0..h_q {
+            let hkv = hq / gqa_ratio;
+            let slope = if op.alibi_slopes {
+                flash_attention_alibi_slope(hq, h_q) as f32
+            } else {
+                0.0
+            };
+            let q_head = (b * h_q + hq) * s_q * d_head;
+            let kv_head = (b * h_kv + hkv) * s_kv * d_head;
+            for qi in 0..s_q {
+                let row_idx = (b * h_q + hq) * s_q + qi;
+                let q_abs = qi + s_kv.saturating_sub(s_q);
+                let mut m_block = f32::NEG_INFINITY;
+                for kvi in 0..s_kv {
+                    let s_slot = row_idx * s_kv + kvi;
+                    if flash_attention_is_masked(
+                        op.mask,
+                        qi,
+                        kvi,
+                        s_q,
+                        s_kv,
+                        op.window_or_chunk_size,
+                    ) {
+                        s_tile[s_slot] = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let mut dot = 0.0f32;
+                    for r in 0..d_head {
+                        dot += q[q_head + qi * d_head + r] * k[kv_head + kvi * d_head + r];
+                    }
+                    let mut logit = dot * op.scale;
+                    if op.alibi_slopes {
+                        logit -= slope * (q_abs.abs_diff(kvi) as f32);
+                    }
+                    s_tile[s_slot] = logit;
+                    if logit > m_block {
+                        m_block = logit;
+                    }
+                }
+                m_i[row_idx] = m_block;
+                if m_block.is_finite() {
+                    let mut l_sum = 0.0f32;
+                    let o_base = row_idx * d_head;
+                    for kvi in 0..s_kv {
+                        let sc = s_tile[row_idx * s_kv + kvi];
+                        if !sc.is_finite() {
+                            continue;
+                        }
+                        let p_raw = (sc - m_block).exp();
+                        let p_mat = if quantize_p {
+                            quantize_f32_to_f16(p_raw)
+                        } else {
+                            p_raw
+                        };
+                        l_sum += p_mat;
+                        if p_mat != 0.0 {
+                            for r in 0..d_head {
+                                o_acc[o_base + r] += p_mat * v[kv_head + kvi * d_head + r];
+                            }
+                        }
+                    }
+                    l_i[row_idx] = l_sum;
+                }
+            }
+        }
+    }
+
+    // Exercise the 4 disjoint scratch sub-arenas inside H14SramModel when untiled scratch is bound.
+    if let Some((sc_off, sc_bytes)) = scratch {
+        let layout = flash_attention_scratch_layout(bh, s_q, s_kv, d_head).ok_or_else(|| {
+            SimError::ShapeMismatch("flash_attention_scratch_layout overflow".to_string())
+        })?;
+        if sc_bytes < layout.total_bytes {
+            return Err(SimError::SramOutOfBounds {
+                offset: sc_off,
+                len: layout.total_bytes,
+                capacity: sc_bytes,
+            });
+        }
+        sram.write_scratch_f32(
+            sc_off + layout.off_o_acc,
+            layout.len_o_acc,
+            &o_acc,
+        )?;
+        sram.write_scratch_f32(sc_off + layout.off_m, layout.len_m, &m_i)?;
+        sram.write_scratch_f32(sc_off + layout.off_l, layout.len_l, &l_i)?;
+        sram.write_scratch_f32(
+            sc_off + layout.off_s,
+            layout.len_s,
+            &s_tile,
+        )?;
+        o_acc = sram.read_scratch_f32(
+            sc_off + layout.off_o_acc,
+            layout.len_o_acc,
+            o_acc.len(),
+        )?;
+        l_i = sram.read_scratch_f32(sc_off + layout.off_l, layout.len_l, rows)?;
+    }
+
+    let mut out = vec![0.0f32; rows * d_head];
+    for (row_idx, &l_val) in l_i.iter().enumerate().take(rows) {
+        let inv_l = if l_val > 0.0 {
+            1.0f32 / l_val
+        } else {
+            0.0f32
+        };
+        let base = row_idx * d_head;
+        for r in 0..d_head {
+            out[base + r] = quantize_for_dtype(o_acc[base + r] * inv_l, out_dtype);
+        }
+    }
+
+    let macs = (rows as u64)
+        .saturating_mul(s_kv as u64)
+        .saturating_mul(d_head as u64)
+        .saturating_mul(2);
+    let elemwise = (rows as u64)
+        .saturating_mul(s_kv as u64)
+        .saturating_mul(6)
+        .saturating_add((rows as u64).saturating_mul(d_head as u64).saturating_mul(2));
+    Ok((out, macs, elemwise))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_quantized_matmul_h14(
+    op: &QuantizedMatMulOp,
+    inp_shape: TensorShape,
+    inp: &[f32],
+    wt_shape: TensorShape,
+    wt_dtype: DType,
+    wt: &[f32],
+    sz_shape: TensorShape,
+    sz: &[f32],
+    out_shape: TensorShape,
+    out_dtype: DType,
+) -> Result<(Vec<f32>, u64), SimError> {
+    let (dims, group_elems, sz_planes) = quantized_matmul_dims_from_meta(
+        op,
+        inp_shape,
+        wt_shape,
+        wt_dtype,
+        sz_shape,
+        DType::Fp16,
+        out_shape,
+    )?;
+    let asym = wt_dtype == DType::UInt4Asym;
+    let global_scale = op.act_scale * op.weight_global_scale;
+    let out_numel = checked_sim_numel(out_shape, "compute_quantized_matmul_h14 out")?;
+    let mut out = vec![0.0f32; out_numel];
+
+    let dequant_w = |q: f32, n_idx: usize, k_idx: usize| -> f32 {
+        let g = k_idx / group_elems;
+        let s = sz[g * sz_planes * dims.n + n_idx];
+        let neg_zp_s = if asym {
+            sz[(g * 2 + 1) * dims.n + n_idx]
+        } else {
+            0.0f32
+        };
+        quantize_f32_to_f16(q * s + neg_zp_s)
+    };
+
+    match op.form {
+        MatMulForm::Conv1x1 => {
+            let spatial = inp_shape.h * inp_shape.w;
+            for b in 0..dims.batch {
+                for co in 0..dims.n {
+                    for s in 0..spatial {
+                        let mut acc = 0.0f32;
+                        for ci in 0..dims.k {
+                            let a = inp[(b * dims.k + ci) * spatial + s];
+                            let w_hat = dequant_w(wt[co * dims.k + ci], co, ci);
+                            acc += a * w_hat;
+                        }
+                        out[(b * dims.n + co) * spatial + s] =
+                            quantize_for_dtype(acc * global_scale, out_dtype);
+                    }
+                }
+            }
+        }
+        MatMulForm::MatMul => {
+            for bh in 0..dims.batch {
+                let a_base = bh * dims.m * dims.k;
+                let o_base = bh * dims.m * dims.n;
+                for i in 0..dims.m {
+                    for j in 0..dims.n {
+                        let mut acc = 0.0f32;
+                        for p in 0..dims.k {
+                            let a = inp[a_base + i * dims.k + p];
+                            let q = if op.transpose_rhs {
+                                wt[j * dims.k + p]
+                            } else {
+                                wt[p * dims.n + j]
+                            };
+                            let w_hat = dequant_w(q, j, p);
+                            acc += a * w_hat;
+                        }
+                        out[o_base + i * dims.n + j] =
+                            quantize_for_dtype(acc * global_scale, out_dtype);
+                    }
+                }
+            }
+        }
+    }
+
+    let macs = (dims.batch as u64)
+        .saturating_mul(dims.m as u64)
+        .saturating_mul(dims.n as u64)
+        .saturating_mul(dims.k as u64);
+    Ok((out, macs))
+}
+
 // ============================================================================
 // Core-Ops Simulator Verification Suite (5 Core Ops + DepthwiseConv1d + Sigmoid + INT8)
 // ============================================================================
@@ -4374,6 +5734,7 @@ mod tests {
         let counters = SimMetricsCounters {
             fp16_mac_ops: 2_000_000,
             int8_mac_ops: 0,
+            int4_dequant_mac_ops: 0,
             elementwise_ops: 0,
             total_dma_in_bytes: 65_536,
             total_dma_out_bytes: 65_536,
@@ -4777,5 +6138,200 @@ mod tests {
             simulate_hwx(&oom, &ins, &cfg),
             Err(SimError::ShapeMismatch(_))
         ));
+    }
+
+    #[test]
+    fn flash_attention_tiled_pingpong_sim_and_hwx_match_online_and_f64_oracle() {
+        use crate::h14_ir::AttentionMaskKind;
+
+        // GQA (H_q=4, H_kv=2) + Causal + ALiBi + non-multiple tail sequence lengths (S_q=20, S_kv=28, d=32)
+        // under a tight PingPong SRAM budget that forces BOTH Q-block and KV-block tiling!
+        let (b_cnt, h_q, h_kv, s_q, s_kv, d) = (1, 4, 2, 20, 28, 32);
+        let mut b = H14GraphBuilder::new("sim_flash_attn_pingpong");
+        let q = b
+            .input("q", TensorShape::nchw(b_cnt, h_q, s_q, d), DType::Fp16)
+            .unwrap();
+        let k = b
+            .input("k", TensorShape::nchw(b_cnt, h_kv, s_kv, d), DType::Fp16)
+            .unwrap();
+        let v = b
+            .input("v", TensorShape::nchw(b_cnt, h_kv, s_kv, d), DType::Fp16)
+            .unwrap();
+        let o = b
+            .flash_attention(
+                "fa",
+                q,
+                k,
+                v,
+                1.0 / (d as f32).sqrt(),
+                AttentionMaskKind::Causal,
+                0,
+                true,
+                DType::Fp16,
+            )
+            .unwrap();
+        b.mark_output(o).unwrap();
+        let g = b.build().unwrap();
+
+        let mut ins = BTreeMap::new();
+        ins.insert(q, deterministic_weights_f32(0xFA10, b_cnt * h_q * s_q * d, 0.9));
+        ins.insert(k, deterministic_weights_f32(0xFA20, b_cnt * h_kv * s_kv * d, 0.9));
+        ins.insert(v, deterministic_weights_f32(0xFA30, b_cnt * h_kv * s_kv * d, 0.8));
+
+        // 1. Untiled simulation must match eval_graph(H14Fp16AccumFp32) at 0 ULP bit-exact.
+        let untiled_cfg = SchedulerConfig::m2_h14_safe();
+        let untiled_sched = schedule_graph(&g, &untiled_cfg).unwrap();
+        assert_eq!(untiled_sched.strategy, TileStrategy::Untiled);
+        let untiled_hwx = compile_and_emit(&g, &untiled_sched, &EmitConfig::m2_h14_default()).unwrap();
+        let untiled_sim = simulate_scheduled_graph(&g, &untiled_sched, &ins).unwrap();
+        let untiled_hwx_sim = simulate_hwx(untiled_hwx.decoded(), &ins, &untiled_cfg).unwrap();
+        let fp16_ref = eval_graph(&g, &ins, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        let fp32_ref = eval_graph(&g, &ins, EvalPrecision::Fp32Reference).unwrap();
+        assert_eq!(untiled_sim.outputs[&o], fp16_ref[&o]);
+        assert_eq!(untiled_hwx_sim.outputs[&o], fp16_ref[&o]);
+
+        // 2. Tight PingPong budget forcing multi-Q, multi-KV PerOp3d tiling with Bank 0 / Bank 1.
+        let mut tiled_cfg = SchedulerConfig::with_sram_budget(32 * 1024);
+        tiled_cfg.double_buffer_pingpong = true;
+        let tiled_sched = schedule_graph(&g, &tiled_cfg).unwrap();
+        assert_eq!(tiled_sched.strategy, TileStrategy::PerOp3d);
+        assert!(tiled_sched.tiles.iter().any(|t| t.accumulate_partial));
+        assert!(tiled_sched.tiles.iter().any(|t| t.sram_bank_base_offset > 0));
+
+        let tiled_hwx = compile_and_emit(&g, &tiled_sched, &EmitConfig::m2_h14_default()).unwrap();
+        let tiled_sim = simulate_scheduled_graph(&g, &tiled_sched, &ins).unwrap();
+        let tiled_hwx_sim = simulate_hwx(tiled_hwx.decoded(), &ins, &tiled_cfg).unwrap();
+
+        // Schedule simulator and direct HWX TD simulator must agree bit-for-bit (0 ULP)!
+        assert_eq!(tiled_hwx_sim.outputs[&o], tiled_sim.outputs[&o]);
+        assert!(tiled_sim.metrics.meets_h14_guardrails());
+        assert!(tiled_hwx_sim.metrics.meets_h14_guardrails());
+        assert!(tiled_sim.metrics.peak_sram_bytes <= 32 * 1024);
+        assert_eq!(tiled_sim.metrics.agx_gpu_vram_bytes, 0);
+
+        let diff = compute_differential_metrics(
+            &tiled_hwx_sim.outputs[&o],
+            &fp32_ref[&o],
+            0.05,
+            0.05,
+            5e-3,
+            2e-2,
+        )
+        .unwrap();
+        assert!(
+            diff.all_finite && diff.max_abs_err <= 2e-3 && diff.cosine_similarity >= 0.9999,
+            "tiled PingPong FlashAttention drift vs f64/fp32 oracle: {diff:?}"
+        );
+
+        // 3. Corrupting a continuation KV-tile TD to alias K_tile onto pinned Q_tile MUST corrupt output.
+        let mut corrupted = tiled_hwx.decoded().clone();
+        let cont_td = corrupted
+            .task_descriptors
+            .iter_mut()
+            .find(|td| (td.subop_flags & (1 << 3)) == 0)
+            .expect("must have KV continuation TD");
+        cont_td.src1_sram_offset = cont_td.src0_sram_offset;
+        let bad_sim = simulate_hwx(&corrupted, &ins, &tiled_cfg).unwrap();
+        assert_ne!(
+            bad_sim.outputs[&o], tiled_hwx_sim.outputs[&o],
+            "aliasing K_tile onto pinned Q_tile must visibly corrupt simulated SRAM output"
+        );
+    }
+
+    #[test]
+    fn quantized_matmul_w4a16_k_split_pingpong_sim_and_hwx_match_dequant_bit_exact() {
+        use crate::h14_ir::{dequantize_weight_int4_grouped, quantize_weight_int4_grouped};
+
+        for (wt_dtype, gs) in [
+            (DType::Int4Sym, QuantGroupSize::G32),
+            (DType::UInt4Asym, QuantGroupSize::G64),
+        ] {
+            let (m, k, n) = (16, 256, 64);
+            let group_elems = gs.resolve(k);
+            let k_groups = k / group_elems;
+            let asym = wt_dtype == DType::UInt4Asym;
+            let raw_w = deterministic_weights_f32(0x9401 + wt_dtype as u64, n * k, 0.5);
+            let (q4, sz) = quantize_weight_int4_grouped(&raw_w, n, k, group_elems, asym)
+                .expect("quantize W4");
+            let sz_planes = if asym { 2 } else { 1 };
+            let deq_w =
+                dequantize_weight_int4_grouped(&q4, &sz, n, k, group_elems, asym, true).unwrap();
+
+            let mut b = H14GraphBuilder::new("sim_w4a16_ksplit");
+            let a = b.input("a", TensorShape::matrix2d(m, k), DType::Fp16).unwrap();
+            let w_q4 = b
+                .weight("w_q4", TensorShape::matrix2d(n, k), wt_dtype, Some(q4))
+                .unwrap();
+            let sz_t = b
+                .weight(
+                    "sz",
+                    TensorShape::nchw(1, k_groups, sz_planes, n),
+                    DType::Fp16,
+                    Some(sz),
+                )
+                .unwrap();
+            let y = b
+                .quantized_matmul("qmm", a, w_q4, sz_t, None, gs, true, 1.0, 1.0, DType::Fp16)
+                .unwrap();
+            b.mark_output(y).unwrap();
+            let q_graph = b.build().unwrap();
+
+            // Naive dequantized FP16 MatMul graph for bit-exact parity proof.
+            let mut b_ref = H14GraphBuilder::new("sim_w4a16_naive_dequant");
+            let a_ref = b_ref
+                .input("a", TensorShape::matrix2d(m, k), DType::Fp16)
+                .unwrap();
+            let w_ref = b_ref
+                .weight("w_fp16", TensorShape::matrix2d(n, k), DType::Fp16, Some(deq_w))
+                .unwrap();
+            let y_ref = b_ref
+                .matmul("mm_ref", a_ref, w_ref, None, true, 1.0, DType::Fp16)
+                .unwrap();
+            b_ref.mark_output(y_ref).unwrap();
+            let ref_graph = b_ref.build().unwrap();
+
+            let x_vals = deterministic_weights_f32(0x9409 + wt_dtype as u64, m * k, 0.75);
+            let mut ins = BTreeMap::new();
+            ins.insert(a, x_vals.clone());
+            let mut ref_ins = BTreeMap::new();
+            ref_ins.insert(a_ref, x_vals);
+            let naive_out = eval_graph(&ref_graph, &ref_ins, EvalPrecision::H14Fp16AccumFp32).unwrap();
+
+            // 1. Untiled simulation + HWX match naive dequantized FP16 MatMul at 0 ULP!
+            let safe_cfg = SchedulerConfig::m2_h14_safe();
+            let untiled_sched = schedule_graph(&q_graph, &safe_cfg).unwrap();
+            let untiled_hwx =
+                compile_and_emit(&q_graph, &untiled_sched, &EmitConfig::m2_h14_default()).unwrap();
+            let untiled_sim = simulate_scheduled_graph(&q_graph, &untiled_sched, &ins).unwrap();
+            let untiled_hwx_sim =
+                simulate_hwx(untiled_hwx.decoded(), &ins, &safe_cfg).unwrap();
+            assert_eq!(untiled_sim.outputs[&y], naive_out[&y_ref]);
+            assert_eq!(untiled_hwx_sim.outputs[&y], naive_out[&y_ref]);
+            assert_eq!(untiled_sim.metrics.int4_dequant_mac_ops, (m * n * k) as u64);
+
+            // 2. Tight PingPong K-split (forces group-aligned K-split + Bank 0/1 PingPong!).
+            let mut tight_cfg = SchedulerConfig::with_sram_budget(16 * 1024);
+            tight_cfg.double_buffer_pingpong = true;
+            let tiled_sched = schedule_graph(&q_graph, &tight_cfg).unwrap();
+            assert_eq!(tiled_sched.strategy, TileStrategy::PerOp3d);
+            assert!(
+                tiled_sched.tiles.iter().any(|t| t.accumulate_partial),
+                "expected K-split accumulate_partial tiles for {wt_dtype:?} {gs:?}"
+            );
+            let tiled_hwx =
+                compile_and_emit(&q_graph, &tiled_sched, &EmitConfig::m2_h14_default()).unwrap();
+            let tiled_sim = simulate_scheduled_graph(&q_graph, &tiled_sched, &ins).unwrap();
+            let tiled_hwx_sim =
+                simulate_hwx(tiled_hwx.decoded(), &ins, &tight_cfg).unwrap();
+
+            // Exact bit-for-bit 0 ULP parity across K-split PingPong sim, HWX sim, and naive dequant!
+            assert_eq!(tiled_sim.outputs[&y], naive_out[&y_ref]);
+            assert_eq!(tiled_hwx_sim.outputs[&y], naive_out[&y_ref]);
+            assert_eq!(tiled_sim.metrics.int4_dequant_mac_ops, (m * n * k) as u64);
+            assert!(tiled_sim.metrics.meets_h14_guardrails());
+            assert!(tiled_hwx_sim.metrics.meets_h14_guardrails());
+            assert!(tiled_sim.metrics.peak_sram_bytes <= 16 * 1024);
+            assert_eq!(tiled_sim.metrics.agx_gpu_vram_bytes, 0);
+        }
     }
 }

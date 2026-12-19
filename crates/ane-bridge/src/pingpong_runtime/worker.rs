@@ -1516,15 +1516,13 @@ fn run_slot_pipeline<B: Backend>(
 
     match submission.readback_mode {
         ReadbackMode::AutoRelease => {
-            let mut started_count = 0usize;
-            for bo in &submission.output_bos {
+            for (started_count, bo) in submission.output_bos.iter().enumerate() {
                 if let Err(err) = shared.backend.dma_buf_sync(*bo, start_read) {
                     for prev in &submission.output_bos[..started_count] {
                         let _ = shared.backend.dma_buf_sync(*prev, end_read);
                     }
                     return Err(RuntimeError::Backend(err));
                 }
-                started_count += 1;
             }
             for bo in &submission.output_bos {
                 shared.backend.dma_buf_sync(*bo, end_read)?;
@@ -1569,15 +1567,13 @@ fn run_slot_pipeline<B: Backend>(
             })
         }
         ReadbackMode::ExplicitReadback => {
-            let mut started_count = 0usize;
-            for bo in &submission.output_bos {
+            for (started_count, bo) in submission.output_bos.iter().enumerate() {
                 if let Err(err) = shared.backend.dma_buf_sync(*bo, start_read) {
                     for prev in &submission.output_bos[..started_count] {
                         let _ = shared.backend.dma_buf_sync(*prev, end_read);
                     }
                     return Err(RuntimeError::Backend(err));
                 }
-                started_count += 1;
             }
             let state_res = {
                 let mut slots = shared.slots.lock().unwrap_or_else(|e| e.into_inner());

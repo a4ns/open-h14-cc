@@ -21,6 +21,8 @@
 //! - Explicit [`MemorySpace`] forbids [`MemorySpace::AgxGpuVram`] (`0 B` AGX GPU VRAM).
 //! - Enforces Apple H14G `64 B` row-stride alignment and `16 KiB` M2 host BO alignment.
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 use std::collections::BTreeMap;
 
@@ -255,6 +257,86 @@ pub fn unpack_f16_le_to_f32(bytes: &[u8]) -> Result<Vec<f32>, IrError> {
     Ok(out)
 }
 
+/// Pack a slice of `f32` quantized integer values into little-endian 4-bit nibbles
+/// (2 elements/byte: low nibble `[3:0]` = even index `2i`, high nibble `[7:4]` = odd index `2i+1`).
+///
+/// - `asymmetric == false` ([`DType::Int4Sym`]): rounds & clamps to `[-8, 7]` (4-bit two's complement).
+/// - `asymmetric == true` ([`DType::UInt4Asym`]): rounds & clamps to `[0, 15]` (unsigned 4-bit).
+#[must_use]
+pub fn pack_f32_slice_to_int4_le(values: &[f32], asymmetric: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len().div_ceil(2));
+    let mut i = 0usize;
+    while i < values.len() {
+        let lo = encode_int4_nibble(values[i], asymmetric);
+        let hi = if i + 1 < values.len() {
+            encode_int4_nibble(values[i + 1], asymmetric)
+        } else {
+            0u8
+        };
+        out.push(lo | (hi << 4));
+        i += 2;
+    }
+    out
+}
+
+#[inline]
+fn encode_int4_nibble(value: f32, asymmetric: bool) -> u8 {
+    if asymmetric {
+        (value.round().clamp(0.0, 15.0) as u8) & 0x0f
+    } else {
+        ((value.round().clamp(-8.0, 7.0) as i8) as u8) & 0x0f
+    }
+}
+
+#[inline]
+fn decode_int4_nibble(nibble: u8, asymmetric: bool) -> f32 {
+    let n = nibble & 0x0f;
+    if asymmetric {
+        f32::from(n)
+    } else {
+        // Sign-extend 4-bit two's complement (`0x8..=0xf` -> `-8..=-1`).
+        f32::from(((n as i8) << 4) >> 4)
+    }
+}
+
+/// Unpack `elem_count` little-endian 4-bit nibble-packed integers into `f32`.
+///
+/// Enforces exact byte length `ceil(elem_count / 2)` and zero high-nibble padding when `elem_count` is odd.
+pub fn unpack_int4_le_to_f32(
+    bytes: &[u8],
+    elem_count: usize,
+    asymmetric: bool,
+) -> Result<Vec<f32>, IrError> {
+    let expected_bytes = elem_count.div_ceil(2);
+    if bytes.len() != expected_bytes {
+        return Err(IrError::InvalidAttribute {
+            op: "unpack_int4_le_to_f32",
+            detail: format!(
+                "expected {expected_bytes} packed bytes for {elem_count} int4 elems, got {}",
+                bytes.len()
+            ),
+        });
+    }
+    if elem_count % 2 == 1
+        && let Some(&last) = bytes.last()
+        && (last >> 4) != 0
+    {
+        return Err(IrError::InvalidAttribute {
+            op: "unpack_int4_le_to_f32",
+            detail: "non-zero unused high nibble on odd int4 element count".to_string(),
+        });
+    }
+    let mut out = Vec::with_capacity(elem_count);
+    for (byte_idx, &b) in bytes.iter().enumerate() {
+        let base = byte_idx * 2;
+        out.push(decode_int4_nibble(b & 0x0f, asymmetric));
+        if base + 1 < elem_count {
+            out.push(decode_int4_nibble(b >> 4, asymmetric));
+        }
+    }
+    Ok(out)
+}
+
 /// Pure-Rust error function `erf(x)` accurate to `< 1.5e-7` across all finite inputs
 /// (zero `libm` dependency; uses power series near 0 and Abramowitz & Stegun 7.1.26).
 #[must_use]
@@ -415,29 +497,77 @@ pub struct NodeId(pub u32);
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
-    /// Native H14G IEEE-754 binary16 (`2 B`).
+    /// Native H14G IEEE-754 binary16 (`16 b`, `2 B`).
     Fp16 = 0,
-    /// Host/reference/accumulator IEEE-754 binary32 (`4 B`).
+    /// Host/reference/accumulator IEEE-754 binary32 (`32 b`, `4 B`).
     Fp32 = 1,
-    /// Quantized signed 8-bit integer (`1 B`).
+    /// Quantized signed 8-bit integer (`8 b`, `1 B`, `[-128, 127]`).
     Int8 = 2,
+    /// Signed 4-bit symmetric two's-complement (`4 b`, `[-8, 7]`), 2 elems/byte LE nibble-packed:
+    /// low nibble `[3:0]` = even index `2i`, high nibble `[7:4]` = odd index `2i + 1`.
+    Int4Sym = 3,
+    /// Unsigned 4-bit affine (`4 b`, `[0, 15]`) paired with per-group FP16 `(scale, neg_zp_scale)`,
+    /// same LE nibble packing (`lo = 2i`, `hi = 2i + 1`).
+    UInt4Asym = 4,
 }
 
 impl DType {
-    /// Element storage size in bytes.
+    /// Bit width per scalar element (`4`, `8`, `16`, or `32`).
+    #[must_use]
+    pub const fn bits_per_elem(self) -> usize {
+        match self {
+            Self::Fp16 => 16,
+            Self::Fp32 => 32,
+            Self::Int8 => 8,
+            Self::Int4Sym | Self::UInt4Asym => 4,
+        }
+    }
+
+    /// Returns `true` iff this dtype packs multiple elements per byte (`4 b`).
+    #[must_use]
+    pub const fn is_sub_byte(self) -> bool {
+        matches!(self, Self::Int4Sym | Self::UInt4Asym)
+    }
+
+    /// Returns `true` iff this dtype is a 4-bit quantized weight representation.
+    #[must_use]
+    pub const fn is_quantized_int4(self) -> bool {
+        matches!(self, Self::Int4Sym | Self::UInt4Asym)
+    }
+
+    /// Checked byte storage for `elems` elements (`ceil(elems / 2)` for 4-bit packed weights).
+    #[must_use]
+    pub const fn storage_bytes_for_elems(self, elems: usize) -> Option<usize> {
+        match self {
+            Self::Fp16 => elems.checked_mul(2),
+            Self::Fp32 => elems.checked_mul(4),
+            Self::Int8 => Some(elems),
+            Self::Int4Sym | Self::UInt4Asym => match elems.checked_add(1) {
+                Some(v) => Some(v / 2),
+                None => None,
+            },
+        }
+    }
+
+    /// Element storage size in whole bytes (`1`, `2`, or `4`).
+    ///
+    /// For sub-byte 4-bit dtypes prefer [`Self::storage_bytes_for_elems`].
     #[must_use]
     pub const fn bytes_per_elem(self) -> usize {
         match self {
             Self::Fp16 => 2,
             Self::Fp32 => 4,
-            Self::Int8 => 1,
+            Self::Int8 | Self::Int4Sym | Self::UInt4Asym => 1,
         }
     }
 
-    /// Returns `true` iff this dtype executes natively in H14G ANE MAC/activation units.
+    /// Returns `true` iff this dtype executes natively in H14G ANE MAC/dequant/activation units.
     #[must_use]
     pub const fn is_ane_native(self) -> bool {
-        matches!(self, Self::Fp16 | Self::Int8)
+        matches!(
+            self,
+            Self::Fp16 | Self::Int8 | Self::Int4Sym | Self::UInt4Asym
+        )
     }
 
     /// Convert raw opcode byte back to [`DType`].
@@ -447,6 +577,8 @@ impl DType {
             0 => Some(Self::Fp16),
             1 => Some(Self::Fp32),
             2 => Some(Self::Int8),
+            3 => Some(Self::Int4Sym),
+            4 => Some(Self::UInt4Asym),
             _ => None,
         }
     }
@@ -605,19 +737,19 @@ impl TensorShape {
         nch.checked_mul(self.w)
     }
 
-    /// Checked dense (unpadded) byte footprint.
+    /// Checked dense (unpadded) byte footprint (supports sub-byte 4-bit packing).
     #[must_use]
     pub const fn dense_bytes(self, dtype: DType) -> Option<usize> {
         let Some(elems) = self.numel() else {
             return None;
         };
-        elems.checked_mul(dtype.bytes_per_elem())
+        dtype.storage_bytes_for_elems(elems)
     }
 
-    /// Checked H14G `64 B`-aligned row stride (`W * sizeof(dtype)` rounded up to `64 B`).
+    /// Checked H14G `64 B`-aligned row stride (`storage_bytes(W, dtype)` rounded up to `64 B`).
     #[must_use]
     pub const fn row_stride_bytes(self, dtype: DType) -> Option<usize> {
-        let Some(raw_row) = self.w.checked_mul(dtype.bytes_per_elem()) else {
+        let Some(raw_row) = dtype.storage_bytes_for_elems(self.w) else {
             return None;
         };
         checked_align_up(raw_row, H14_ROW_STRIDE_ALIGN)
@@ -635,14 +767,14 @@ impl TensorShape {
     /// Checked H14G SRAM byte footprint with `64 B` inner-stride alignment.
     ///
     /// - For spatial tensors (`H > 1 || W > 1`), aligns each `W` row to `64 B`
-    ///   (`N * C * H * align_up(W * elem, 64)`).
+    ///   (`N * C * H * align_up(storage_bytes(W, dtype), 64)`).
     /// - For packed `1x1` kernel / channel-vector tensors (`H == 1 && W == 1`, e.g.,
     ///   Conv1x1 weights `[C_out, C_in, 1, 1]` and affine vectors `[1, C, 1, 1]`),
-    ///   packs along `C` (`N * align_up(C * elem, 64)`), avoiding 32x spatial bloat.
+    ///   packs along `C` (`N * align_up(storage_bytes(C, dtype), 64)`), avoiding 32x spatial bloat.
     #[must_use]
     pub const fn ane_padded_bytes(self, dtype: DType) -> Option<usize> {
         if self.h == 1 && self.w == 1 {
-            let Some(raw_c) = self.c.checked_mul(dtype.bytes_per_elem()) else {
+            let Some(raw_c) = dtype.storage_bytes_for_elems(self.c) else {
                 return None;
             };
             let Some(c_stride) = checked_align_up(raw_c, H14_ROW_STRIDE_ALIGN) else {
@@ -705,7 +837,7 @@ impl TensorAxis {
     }
 }
 
-/// Canonical opcode byte for H14G IR operators (5 Week-4 StencilANE kill-gate ops + Audio-DSP ops).
+/// Canonical opcode byte for H14G IR operators (StencilANE core + Audio-DSP + FlashAttention-2 + W4A16).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OpOpcode {
@@ -715,6 +847,8 @@ pub enum OpOpcode {
     Softmax = 0x04,
     ResidualAdd = 0x05,
     DepthwiseConv1d = 0x06,
+    FlashAttention = 0x07,
+    QuantizedMatMul = 0x08,
 }
 
 impl OpOpcode {
@@ -728,6 +862,8 @@ impl OpOpcode {
             0x04 => Some(Self::Softmax),
             0x05 => Some(Self::ResidualAdd),
             0x06 => Some(Self::DepthwiseConv1d),
+            0x07 => Some(Self::FlashAttention),
+            0x08 => Some(Self::QuantizedMatMul),
             _ => None,
         }
     }
@@ -742,6 +878,8 @@ impl OpOpcode {
             Self::Softmax => "SOFTMAX",
             Self::ResidualAdd => "RESIDUAL_ADD",
             Self::DepthwiseConv1d => "DEPTHWISE_CONV1D",
+            Self::FlashAttention => "FLASH_ATTN",
+            Self::QuantizedMatMul => "QUANT_MATMUL",
         }
     }
 }
@@ -954,7 +1092,510 @@ pub const fn depthwise_conv1d_out_len(
     Some((padded_w - eff_k) / stride + 1)
 }
 
-/// H14G IR operator enum (5 Week-4 StencilANE kill-gate ops + `DepthwiseConv1d` for audio DSP).
+/// Masking pattern for fused [`FlashAttentionOp`] (`0x07`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionMaskKind {
+    /// Bidirectional full attention (Whisper Encoder self-attn & Decoder cross-attn).
+    None = 0,
+    /// Lower-triangular causal mask (`kv_pos <= q_pos + (S_kv - S_q)`, Whisper Decoder self-attn).
+    Causal = 1,
+    /// Causal sliding window (`q_pos + (S_kv - S_q) - window < kv_pos <= q_pos + (S_kv - S_q)`).
+    SlidingWindow = 2,
+    /// Chunk-causal block attention (`kv_pos < ((q_pos / chunk) + 1) * chunk`, Streaming Conformer).
+    ChunkCausal = 3,
+}
+
+impl AttentionMaskKind {
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::Causal),
+            2 => Some(Self::SlidingWindow),
+            3 => Some(Self::ChunkCausal),
+            _ => None,
+        }
+    }
+}
+
+/// Evaluate whether key/value position `kv_pos` is masked out for query position `q_pos`.
+#[must_use]
+pub const fn flash_attention_is_masked(
+    mask: AttentionMaskKind,
+    q_pos: usize,
+    kv_pos: usize,
+    s_q: usize,
+    s_kv: usize,
+    window_or_chunk_size: u16,
+) -> bool {
+    match mask {
+        AttentionMaskKind::None => false,
+        AttentionMaskKind::Causal => {
+            let q_abs = q_pos + s_kv.saturating_sub(s_q);
+            kv_pos > q_abs
+        }
+        AttentionMaskKind::SlidingWindow => {
+            let q_abs = q_pos + s_kv.saturating_sub(s_q);
+            let w = window_or_chunk_size as usize;
+            kv_pos > q_abs || kv_pos.saturating_add(w) <= q_abs
+        }
+        AttentionMaskKind::ChunkCausal => {
+            let c = window_or_chunk_size as usize;
+            if c == 0 {
+                return false;
+            }
+            let chunk_end = (q_pos / c).saturating_add(1).saturating_mul(c);
+            kv_pos >= chunk_end
+        }
+    }
+}
+
+/// Analytic ALiBi head slope `2^(-8 * (h + 1) / H_q)` for query head `h` of `h_q`.
+#[must_use]
+pub fn flash_attention_alibi_slope(head_idx: usize, h_q: usize) -> f64 {
+    2.0_f64.powf(-8.0 * ((head_idx + 1) as f64) / (h_q.max(1) as f64))
+}
+
+/// Exact `64 B`-aligned sub-buffer layout of [`FlashAttentionOp`]'s FP32 online-softmax scratchpad.
+///
+/// Shared verbatim across `h14_ir.rs`, `tile_scheduler.rs`, `hwx_emit.rs`, `sim.rs`, and `smt_export.rs`
+/// so all 4 sub-arenas (`O_acc`, `m_i`, `l_i`, `S_tile`) are byte-exact and provably disjoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlashAttentionScratchLayout {
+    pub off_o_acc: usize,
+    pub len_o_acc: usize,
+    pub off_m: usize,
+    pub len_m: usize,
+    pub off_l: usize,
+    pub len_l: usize,
+    pub off_s: usize,
+    pub len_s: usize,
+    pub total_bytes: usize,
+}
+
+/// Compute exact `64 B`-aligned sub-offsets for `(O_acc, m_i, l_i, S_tile)` inside FlashAttention scratch.
+///
+/// `bh_g = batch * h_g` is the number of active `(batch, query_head)` slices in the tile.
+#[must_use]
+pub const fn flash_attention_scratch_layout(
+    bh_g: usize,
+    b_r: usize,
+    b_c: usize,
+    d_head: usize,
+) -> Option<FlashAttentionScratchLayout> {
+    if bh_g == 0 || b_r == 0 || b_c == 0 || d_head == 0 {
+        return None;
+    }
+    let Some(d_f32) = d_head.checked_mul(4) else {
+        return None;
+    };
+    let Some(o_row) = checked_align_up(d_f32, H14_SRAM_ALIGN_BYTES) else {
+        return None;
+    };
+    let Some(bh_br) = bh_g.checked_mul(b_r) else {
+        return None;
+    };
+    let Some(o_raw) = bh_br.checked_mul(o_row) else {
+        return None;
+    };
+    let Some(len_o_acc) = checked_align_up(o_raw, H14_SRAM_ALIGN_BYTES) else {
+        return None;
+    };
+
+    let Some(br_f32) = b_r.checked_mul(4) else {
+        return None;
+    };
+    let Some(ml_row) = checked_align_up(br_f32, H14_SRAM_ALIGN_BYTES) else {
+        return None;
+    };
+    let Some(ml_raw) = bh_g.checked_mul(ml_row) else {
+        return None;
+    };
+    let Some(len_m) = checked_align_up(ml_raw, H14_SRAM_ALIGN_BYTES) else {
+        return None;
+    };
+    let len_l = len_m;
+
+    let Some(bc_f32) = b_c.checked_mul(4) else {
+        return None;
+    };
+    let Some(s_row) = checked_align_up(bc_f32, H14_SRAM_ALIGN_BYTES) else {
+        return None;
+    };
+    let Some(s_raw) = bh_br.checked_mul(s_row) else {
+        return None;
+    };
+    let Some(len_s) = checked_align_up(s_raw, H14_SRAM_ALIGN_BYTES) else {
+        return None;
+    };
+
+    let off_o_acc = 0usize;
+    let off_m = len_o_acc;
+    let Some(off_l) = off_m.checked_add(len_m) else {
+        return None;
+    };
+    let Some(off_s) = off_l.checked_add(len_l) else {
+        return None;
+    };
+    let Some(total_bytes) = off_s.checked_add(len_s) else {
+        return None;
+    };
+    Some(FlashAttentionScratchLayout {
+        off_o_acc,
+        len_o_acc,
+        off_m,
+        len_m,
+        off_l,
+        len_l,
+        off_s,
+        len_s,
+        total_bytes,
+    })
+}
+
+/// Operator 7: Fused tiled FlashAttention-2 (`(Q, K, V) -> O`) with online FP32 softmax (`0x07`).
+///
+/// Layout: `Q [B, H_q, S_q, d_head]`, `K [B, H_kv, S_kv, d_head]`, `V [B, H_kv, S_kv, d_head]`,
+/// `O [B, H_q, S_q, d_head]` (`H_q % H_kv == 0`, supporting MHA, GQA, and MQA).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlashAttentionOp {
+    pub q: TensorId,
+    pub k: TensorId,
+    pub v: TensorId,
+    pub output: TensorId,
+    /// Logit scale (typically `1.0 / sqrt(d_head)`, finite `> 0.0`).
+    pub scale: f32,
+    pub mask: AttentionMaskKind,
+    /// Non-zero iff `SlidingWindow | ChunkCausal`; `0` iff `None | Causal`.
+    pub window_or_chunk_size: u16,
+    /// Online softmax accumulators (`O_acc`, `m_i`, `l_i`, `S_tile`) held in FP32 (required `true`).
+    pub accumulate_fp32: bool,
+    /// Optional analytic ALiBi head slope bias (`-m_h * |q_abs - kv_pos|`).
+    pub alibi_slopes: bool,
+}
+
+/// Group granularity along reduction dimension `K` for [`QuantizedMatMulOp`] (`0x08`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuantGroupSize {
+    G32 = 0,
+    G64 = 1,
+    G128 = 2,
+    PerChannel = 3,
+}
+
+impl QuantGroupSize {
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::G32),
+            1 => Some(Self::G64),
+            2 => Some(Self::G128),
+            3 => Some(Self::PerChannel),
+            _ => None,
+        }
+    }
+
+    /// Resolve the group size in elements along `K`.
+    #[must_use]
+    pub const fn resolve(self, k: usize) -> usize {
+        match self {
+            Self::G32 => 32,
+            Self::G64 => 64,
+            Self::G128 => 128,
+            Self::PerChannel => k,
+        }
+    }
+}
+
+/// Operator 8: Grouped W4A16 / W4A8 Quantized MatMul / Conv1x1 (`0x08`).
+///
+/// Packs 4-bit weights (`Int4Sym` or `UInt4Asym`) with explicit group-major FP16 `scale_zero`
+/// (`[1, K/G, 1, N]` for symmetric or `[1, K/G, 2, N]` for asymmetric `(scale, neg_zp_scale)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuantizedMatMulOp {
+    pub form: MatMulForm,
+    pub input: TensorId,
+    pub weight_q4: TensorId,
+    pub scale_zero: TensorId,
+    pub output: TensorId,
+    pub group_size: QuantGroupSize,
+    pub transpose_rhs: bool,
+    /// Activation scale (`1.0` for W4A16; dequant scale `> 0.0` for W4A8).
+    pub act_scale: f32,
+    /// Global post-MAC scale multiplier (finite, non-zero).
+    pub weight_global_scale: f32,
+    /// FP32 MAC accumulation (required `true`).
+    pub accumulate_fp32: bool,
+}
+
+impl QuantizedMatMulOp {
+    /// Validate shapes and extract canonical `{ batch, m, k, n }` GEMM dimensions.
+    pub fn extract_dims(&self, graph: &H14Graph) -> Result<MatMulDims, IrError> {
+        let inp = graph.require_tensor(self.input)?.shape;
+        let wt = graph.require_tensor(self.weight_q4)?.shape;
+        let out = graph.require_tensor(self.output)?.shape;
+
+        match self.form {
+            MatMulForm::Conv1x1 => {
+                let c_in = inp.c;
+                let c_out = wt.n;
+                if wt.c != c_in || wt.h != 1 || wt.w != 1 {
+                    return Err(IrError::ShapeMismatch {
+                        context: "QuantizedConv1x1.weight_q4",
+                        detail: format!("expected [{c_out}, {c_in}, 1, 1], got {:?}", wt.dims()),
+                    });
+                }
+                let expected_out = TensorShape::nchw(inp.n, c_out, inp.h, inp.w);
+                if out != expected_out {
+                    return Err(IrError::ShapeMismatch {
+                        context: "QuantizedConv1x1.output",
+                        detail: format!(
+                            "expected {:?}, got {:?}",
+                            expected_out.dims(),
+                            out.dims()
+                        ),
+                    });
+                }
+                let m = inp
+                    .h
+                    .checked_mul(inp.w)
+                    .ok_or(IrError::SizeOverflow("QuantizedConv1x1 spatial M"))?;
+                Ok(MatMulDims {
+                    batch: inp.n,
+                    m,
+                    k: c_in,
+                    n: c_out,
+                })
+            }
+            MatMulForm::MatMul => {
+                let m = inp.h;
+                let k = inp.w;
+                let (wt_k, n) = if self.transpose_rhs {
+                    (wt.w, wt.h)
+                } else {
+                    (wt.h, wt.w)
+                };
+                if wt_k != k {
+                    return Err(IrError::ShapeMismatch {
+                        context: "QuantizedMatMul.weight_q4",
+                        detail: format!(
+                            "inner dimension K mismatch: input K={k}, weight K={wt_k} (transpose_rhs={})",
+                            self.transpose_rhs
+                        ),
+                    });
+                }
+                if wt.n != 1 || wt.c != 1 {
+                    return Err(IrError::ShapeMismatch {
+                        context: "QuantizedMatMul.weight_q4.batch",
+                        detail: format!(
+                            "quantized weight must be shared 2D [1, 1, ..], got ({}, {})",
+                            wt.n, wt.c
+                        ),
+                    });
+                }
+                let expected_out = TensorShape::nchw(inp.n, inp.c, m, n);
+                if out != expected_out {
+                    return Err(IrError::ShapeMismatch {
+                        context: "QuantizedMatMul.output",
+                        detail: format!(
+                            "expected {:?}, got {:?}",
+                            expected_out.dims(),
+                            out.dims()
+                        ),
+                    });
+                }
+                let batch = inp
+                    .n
+                    .checked_mul(inp.c)
+                    .ok_or(IrError::SizeOverflow("QuantizedMatMul batch"))?;
+                Ok(MatMulDims { batch, m, k, n })
+            }
+        }
+    }
+}
+
+/// Quantize a row-major `[n, k]` FP32 weight matrix into 4-bit integer values (`Int4Sym` or `UInt4Asym`)
+/// and group-major FP16 `scale_zero` (`[1, k / group_size, 1 or 2, n]`).
+///
+/// Returns `(q4_as_f32_ints, scale_zero_f32)` matching [`TensorDesc::const_data_f32`].
+pub fn quantize_weight_int4_grouped(
+    weights_nk: &[f32],
+    n: usize,
+    k: usize,
+    group_size: usize,
+    asymmetric: bool,
+) -> Result<(Vec<f32>, Vec<f32>), IrError> {
+    if n == 0 || k == 0 || !k.is_multiple_of(2) || group_size == 0 || !k.is_multiple_of(group_size)
+    {
+        return Err(IrError::InvalidAttribute {
+            op: "quantize_weight_int4_grouped",
+            detail: format!(
+                "invalid dims n={n}, k={k}, group_size={group_size} (require n>0, k>0 even, k % group_size == 0)"
+            ),
+        });
+    }
+    let expected = n
+        .checked_mul(k)
+        .ok_or(IrError::SizeOverflow("quantize_weight_int4_grouped"))?;
+    if weights_nk.len() != expected {
+        return Err(IrError::ShapeMismatch {
+            context: "quantize_weight_int4_grouped",
+            detail: format!("expected {expected} weights, got {}", weights_nk.len()),
+        });
+    }
+
+    let num_groups = k / group_size;
+    let sz_planes = if asymmetric { 2 } else { 1 };
+    let mut q4 = vec![0.0f32; expected];
+    let mut scale_zero = vec![0.0f32; num_groups * sz_planes * n];
+
+    for row in 0..n {
+        for g in 0..num_groups {
+            let k_start = g * group_size;
+            let row_slice = &weights_nk[row * k + k_start..row * k + k_start + group_size];
+            if !asymmetric {
+                let mut amax = 0.0f32;
+                for &w in row_slice {
+                    let aw = w.abs();
+                    if aw > amax {
+                        amax = aw;
+                    }
+                }
+                let s = if amax == 0.0 {
+                    1.0f32
+                } else {
+                    quantize_f32_to_f16((amax / 7.0).max(1e-6))
+                };
+                scale_zero[g * n + row] = s;
+                for (i, &w) in row_slice.iter().enumerate() {
+                    let q = if amax == 0.0 {
+                        0.0f32
+                    } else {
+                        (w / s).round().clamp(-8.0, 7.0)
+                    };
+                    q4[row * k + k_start + i] = q;
+                }
+            } else {
+                let mut w_min = f32::INFINITY;
+                let mut w_max = f32::NEG_INFINITY;
+                for &w in row_slice {
+                    if w < w_min {
+                        w_min = w;
+                    }
+                    if w > w_max {
+                        w_max = w;
+                    }
+                }
+                let range = w_max - w_min;
+                let (s, neg_zp_s, const_zero) = if range == 0.0 {
+                    if w_min == 0.0 {
+                        (1.0f32, 0.0f32, true)
+                    } else {
+                        (
+                            quantize_f32_to_f16((w_min.abs() / 15.0).max(1e-6)),
+                            quantize_f32_to_f16(w_min),
+                            true,
+                        )
+                    }
+                } else {
+                    let s = quantize_f32_to_f16((range / 15.0).max(1e-6));
+                    let zp = (-w_min / s).round().clamp(0.0, 15.0);
+                    let neg_zp_s = quantize_f32_to_f16(-zp * s);
+                    (s, neg_zp_s, false)
+                };
+                let sz_base = g * 2 * n;
+                scale_zero[sz_base + row] = s;
+                scale_zero[sz_base + n + row] = neg_zp_s;
+                for (i, &w) in row_slice.iter().enumerate() {
+                    let q = if const_zero {
+                        0.0f32
+                    } else {
+                        ((w - neg_zp_s) / s).round().clamp(0.0, 15.0)
+                    };
+                    q4[row * k + k_start + i] = q;
+                }
+            }
+        }
+    }
+
+    Ok((q4, scale_zero))
+}
+
+/// Dequantize grouped 4-bit weights (`[n, k]` row-major) + group-major FP16 `scale_zero`
+/// back into `[n, k]` dense floats (optionally quantizing each dequantized weight to FP16
+/// to match H14G W4A16 on-the-fly dequantization).
+pub fn dequantize_weight_int4_grouped(
+    q4_nk: &[f32],
+    scale_zero: &[f32],
+    n: usize,
+    k: usize,
+    group_size: usize,
+    asymmetric: bool,
+    quantize_to_f16: bool,
+) -> Result<Vec<f32>, IrError> {
+    if n == 0 || k == 0 || !k.is_multiple_of(2) || group_size == 0 || !k.is_multiple_of(group_size)
+    {
+        return Err(IrError::InvalidAttribute {
+            op: "dequantize_weight_int4_grouped",
+            detail: format!("invalid dims n={n}, k={k}, group_size={group_size}"),
+        });
+    }
+    let expected = n
+        .checked_mul(k)
+        .ok_or(IrError::SizeOverflow("dequantize_weight_int4_grouped"))?;
+    let num_groups = k / group_size;
+    let sz_planes = if asymmetric { 2 } else { 1 };
+    let expected_sz = num_groups * sz_planes * n;
+    if q4_nk.len() != expected || scale_zero.len() != expected_sz {
+        return Err(IrError::ShapeMismatch {
+            context: "dequantize_weight_int4_grouped",
+            detail: format!(
+                "q4 len {} (exp {expected}), scale_zero len {} (exp {expected_sz})",
+                q4_nk.len(),
+                scale_zero.len()
+            ),
+        });
+    }
+
+    let mut out = vec![0.0f32; expected];
+    for row in 0..n {
+        for p in 0..k {
+            let g = p / group_size;
+            let q = if asymmetric {
+                q4_nk[row * k + p].round().clamp(0.0, 15.0)
+            } else {
+                q4_nk[row * k + p].round().clamp(-8.0, 7.0)
+            };
+            let s_raw = scale_zero[g * sz_planes * n + row];
+            let s = if quantize_to_f16 {
+                quantize_f32_to_f16(s_raw)
+            } else {
+                s_raw
+            };
+            let neg_zp_s = if asymmetric {
+                let raw = scale_zero[(g * 2 + 1) * n + row];
+                if quantize_to_f16 {
+                    quantize_f32_to_f16(raw)
+                } else {
+                    raw
+                }
+            } else {
+                0.0f32
+            };
+            let w_hat = q * s + neg_zp_s;
+            out[row * k + p] = if quantize_to_f16 {
+                quantize_f32_to_f16(w_hat)
+            } else {
+                w_hat
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// H14G IR operator enum (StencilANE core ops + Audio-DSP + FlashAttention-2 + W4A16 QuantizedMatMul).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum H14Op {
     MatMulConv1x1(MatMulConv1x1Op),
@@ -963,6 +1604,8 @@ pub enum H14Op {
     Softmax(SoftmaxOp),
     ResidualAdd(ResidualAddOp),
     DepthwiseConv1d(DepthwiseConv1dOp),
+    FlashAttention(FlashAttentionOp),
+    QuantizedMatMul(QuantizedMatMulOp),
 }
 
 impl H14Op {
@@ -976,6 +1619,8 @@ impl H14Op {
             Self::Softmax(_) => OpOpcode::Softmax,
             Self::ResidualAdd(_) => OpOpcode::ResidualAdd,
             Self::DepthwiseConv1d(_) => OpOpcode::DepthwiseConv1d,
+            Self::FlashAttention(_) => OpOpcode::FlashAttention,
+            Self::QuantizedMatMul(_) => OpOpcode::QuantizedMatMul,
         }
     }
 
@@ -989,6 +1634,8 @@ impl H14Op {
             Self::Softmax(op) => op.output,
             Self::ResidualAdd(op) => op.output,
             Self::DepthwiseConv1d(op) => op.output,
+            Self::FlashAttention(op) => op.output,
+            Self::QuantizedMatMul(op) => op.output,
         }
     }
 
@@ -1030,6 +1677,16 @@ impl H14Op {
                     ids.push(b);
                 }
             }
+            Self::FlashAttention(op) => {
+                ids.push(op.q);
+                ids.push(op.k);
+                ids.push(op.v);
+            }
+            Self::QuantizedMatMul(op) => {
+                ids.push(op.input);
+                ids.push(op.weight_q4);
+                ids.push(op.scale_zero);
+            }
         }
         ids
     }
@@ -1044,7 +1701,9 @@ impl H14Op {
             | Self::LayerNorm(_)
             | Self::Softmax(_)
             | Self::ResidualAdd(_)
-            | Self::DepthwiseConv1d(_) => None,
+            | Self::DepthwiseConv1d(_)
+            | Self::FlashAttention(_)
+            | Self::QuantizedMatMul(_) => None,
         }
     }
 
@@ -1099,6 +1758,31 @@ impl H14Op {
                 let bias_flops = if op.bias.is_some() { out_numel } else { 0 };
                 Ok(mac_flops.saturating_add(bias_flops))
             }
+            Self::FlashAttention(op) => {
+                let q_shape = graph.require_tensor(op.q)?.shape;
+                let k_shape = graph.require_tensor(op.k)?.shape;
+                let b = q_shape.n as u64;
+                let h_q = q_shape.c as u64;
+                let s_q = q_shape.h as u64;
+                let d_head = q_shape.w as u64;
+                let s_kv = k_shape.h as u64;
+                // 2*d (QK^T) + 2*d (PV) + 8 (online softmax / rescale) per (q, kv) pair.
+                let per_pair = d_head.saturating_mul(4).saturating_add(8);
+                Ok(b.saturating_mul(h_q)
+                    .saturating_mul(s_q)
+                    .saturating_mul(s_kv)
+                    .saturating_mul(per_pair))
+            }
+            Self::QuantizedMatMul(op) => {
+                let d = op.extract_dims(graph)?;
+                let wt = graph.require_tensor(op.weight_q4)?;
+                let macs = (d.batch as u64)
+                    .saturating_mul(d.m as u64)
+                    .saturating_mul(d.n as u64)
+                    .saturating_mul(d.k as u64);
+                let dequant_per = if wt.dtype == DType::UInt4Asym { 2u64 } else { 1u64 };
+                Ok(macs.saturating_mul(2 + dequant_per))
+            }
         }
     }
 
@@ -1135,6 +1819,28 @@ impl H14Op {
                     let strip_c = out.shape.c.min(64);
                     let strip_w = out.shape.w.min(64);
                     strip_c.saturating_mul(strip_w).saturating_mul(4)
+                } else {
+                    0
+                }
+            }
+            Self::FlashAttention(op) => {
+                let q = graph.require_tensor(op.q)?.shape;
+                let k = graph.require_tensor(op.k)?.shape;
+                let bh = q
+                    .n
+                    .checked_mul(q.c)
+                    .ok_or(IrError::SizeOverflow("FlashAttention scratch bh"))?;
+                let layout = flash_attention_scratch_layout(bh, q.h, k.h, q.w)
+                    .ok_or(IrError::SizeOverflow("FlashAttention scratch layout"))?;
+                layout.total_bytes
+            }
+            Self::QuantizedMatMul(op) => {
+                let out = graph.require_tensor(op.output)?;
+                if op.accumulate_fp32 && out.dtype != DType::Fp32 {
+                    let d = op.extract_dims(graph)?;
+                    let strip_m = d.m.min(64);
+                    let strip_n = d.n.min(64);
+                    strip_m.saturating_mul(strip_n).saturating_mul(4)
                 } else {
                     0
                 }
@@ -1776,6 +2482,217 @@ impl H14Graph {
                 }
                 Ok(())
             }
+            H14Op::FlashAttention(fa) => {
+                if !fa.scale.is_finite() || fa.scale <= 0.0 {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!("scale must be finite > 0, got {}", fa.scale),
+                    });
+                }
+                if !fa.accumulate_fp32 {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: "accumulate_fp32 must be true for numerically stable online softmax"
+                            .to_string(),
+                    });
+                }
+                let needs_win = matches!(
+                    fa.mask,
+                    AttentionMaskKind::SlidingWindow | AttentionMaskKind::ChunkCausal
+                );
+                if needs_win != (fa.window_or_chunk_size > 0) {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!(
+                            "window_or_chunk_size={} inconsistent with mask {:?}",
+                            fa.window_or_chunk_size, fa.mask
+                        ),
+                    });
+                }
+
+                let q = self.require_tensor(fa.q)?;
+                let k = self.require_tensor(fa.k)?;
+                let v = self.require_tensor(fa.v)?;
+                let out = self.require_tensor(fa.output)?;
+
+                let (b, h_q, s_q, d_head) = (q.shape.n, q.shape.c, q.shape.h, q.shape.w);
+                let (kb, h_kv, s_kv, kd) = (k.shape.n, k.shape.c, k.shape.h, k.shape.w);
+                if kb != b || kd != d_head {
+                    return Err(IrError::ShapeMismatch {
+                        context: "FlashAttention.k",
+                        detail: format!(
+                            "K shape {:?} incompatible with Q shape {:?}",
+                            k.shape.dims(),
+                            q.shape.dims()
+                        ),
+                    });
+                }
+                if v.shape != k.shape {
+                    return Err(IrError::ShapeMismatch {
+                        context: "FlashAttention.v",
+                        detail: format!(
+                            "V shape {:?} must equal K shape {:?}",
+                            v.shape.dims(),
+                            k.shape.dims()
+                        ),
+                    });
+                }
+                if out.shape != q.shape {
+                    return Err(IrError::ShapeMismatch {
+                        context: "FlashAttention.output",
+                        detail: format!(
+                            "O shape {:?} must equal Q shape {:?}",
+                            out.shape.dims(),
+                            q.shape.dims()
+                        ),
+                    });
+                }
+                if h_kv == 0 || h_q < h_kv || !h_q.is_multiple_of(h_kv) || h_kv > u16::MAX as usize
+                {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!(
+                            "invalid head counts H_q={h_q}, H_kv={h_kv} (require H_q % H_kv == 0 and H_kv <= u16::MAX)"
+                        ),
+                    });
+                }
+                if d_head == 0 || d_head > 256 || !d_head.is_multiple_of(H14_CHANNEL_TILE_MIN) {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!(
+                            "d_head={d_head} must be a multiple of {H14_CHANNEL_TILE_MIN} in 16..=256"
+                        ),
+                    });
+                }
+                if matches!(
+                    fa.mask,
+                    AttentionMaskKind::Causal | AttentionMaskKind::SlidingWindow
+                ) && s_q > s_kv
+                {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!(
+                            "{:?} mask requires S_q ({s_q}) <= S_kv ({s_kv})",
+                            fa.mask
+                        ),
+                    });
+                }
+                if !matches!(q.dtype, DType::Fp16 | DType::Fp32) {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!("Q dtype {:?} must be Fp16 or Fp32", q.dtype),
+                    });
+                }
+                if k.dtype != v.dtype {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!(
+                            "K dtype {:?} must equal V dtype {:?}",
+                            k.dtype, v.dtype
+                        ),
+                    });
+                }
+                let kv_dtype_ok = match q.dtype {
+                    DType::Fp16 => matches!(k.dtype, DType::Fp16 | DType::Int8),
+                    DType::Fp32 => k.dtype == DType::Fp32,
+                    _ => false,
+                };
+                if !kv_dtype_ok {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!(
+                            "K/V dtype {:?} incompatible with Q dtype {:?}",
+                            k.dtype, q.dtype
+                        ),
+                    });
+                }
+                if !matches!(out.dtype, DType::Fp16 | DType::Fp32) {
+                    return Err(IrError::InvalidAttribute {
+                        op: "FlashAttention",
+                        detail: format!("O dtype {:?} must be Fp16 or Fp32", out.dtype),
+                    });
+                }
+                Ok(())
+            }
+            H14Op::QuantizedMatMul(qm) => {
+                if !qm.accumulate_fp32 {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: "accumulate_fp32 must be true for W4A16/W4A8".to_string(),
+                    });
+                }
+                if !qm.act_scale.is_finite() || qm.act_scale <= 0.0 {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: format!("act_scale must be finite > 0, got {}", qm.act_scale),
+                    });
+                }
+                if !qm.weight_global_scale.is_finite() || qm.weight_global_scale == 0.0 {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: format!(
+                            "weight_global_scale must be finite non-zero, got {}",
+                            qm.weight_global_scale
+                        ),
+                    });
+                }
+                let inp = self.require_tensor(qm.input)?;
+                let wt = self.require_tensor(qm.weight_q4)?;
+                let sz = self.require_tensor(qm.scale_zero)?;
+                let out = self.require_tensor(qm.output)?;
+
+                if !matches!(inp.dtype, DType::Fp16 | DType::Int8) {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: format!("input dtype {:?} must be Fp16 or Int8", inp.dtype),
+                    });
+                }
+                if !wt.dtype.is_quantized_int4() {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: format!(
+                            "weight_q4 dtype {:?} must be Int4Sym or UInt4Asym",
+                            wt.dtype
+                        ),
+                    });
+                }
+                if sz.dtype != DType::Fp16 {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: format!("scale_zero dtype {:?} must be Fp16", sz.dtype),
+                    });
+                }
+                if !matches!(out.dtype, DType::Fp16 | DType::Fp32) {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: format!("output dtype {:?} must be Fp16 or Fp32", out.dtype),
+                    });
+                }
+                let dims = qm.extract_dims(self)?;
+                let g = qm.group_size.resolve(dims.k);
+                if !dims.k.is_multiple_of(2) || g == 0 || !dims.k.is_multiple_of(g) {
+                    return Err(IrError::InvalidAttribute {
+                        op: "QuantizedMatMul",
+                        detail: format!(
+                            "K={} must be even and divisible by group_size={g}",
+                            dims.k
+                        ),
+                    });
+                }
+                let sz_planes = if wt.dtype == DType::UInt4Asym { 2 } else { 1 };
+                let expected_sz = TensorShape::nchw(1, dims.k / g, sz_planes, dims.n);
+                if sz.shape != expected_sz {
+                    return Err(IrError::ShapeMismatch {
+                        context: "QuantizedMatMul.scale_zero",
+                        detail: format!(
+                            "expected group-major {:?}, got {:?}",
+                            expected_sz.dims(),
+                            sz.shape.dims()
+                        ),
+                    });
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2238,6 +3155,169 @@ impl H14GraphBuilder {
         Ok(out_id)
     }
 
+    /// Append a fused tiled `FlashAttention` node (`(Q, K, V) -> O`) with FP32 online softmax.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention(
+        &mut self,
+        name: impl Into<String>,
+        q: TensorId,
+        k: TensorId,
+        v: TensorId,
+        scale: f32,
+        mask: AttentionMaskKind,
+        window_or_chunk_size: u16,
+        alibi_slopes: bool,
+        out_dtype: DType,
+    ) -> Result<TensorId, IrError> {
+        let q_shape = self.get_tensor(q)?.shape;
+        let name = name.into();
+        let out_id = self.push_tensor(
+            format!("{name}_out"),
+            q_shape,
+            out_dtype,
+            MemoryRole::Activation,
+            MemorySpace::H14Sram,
+            None,
+        )?;
+        let node_id = self.next_node_id();
+        self.nodes.push(H14Node {
+            id: node_id,
+            name,
+            op: H14Op::FlashAttention(FlashAttentionOp {
+                q,
+                k,
+                v,
+                output: out_id,
+                scale,
+                mask,
+                window_or_chunk_size,
+                accumulate_fp32: true,
+                alibi_slopes,
+            }),
+        });
+        Ok(out_id)
+    }
+
+    /// Append a W4A16/W4A8 `QuantizedMatMul` node in `Conv1x1` form, optionally lowering `bias`
+    /// via an in-place broadcast `ResidualAdd` (preserving the 3-source `128 B` TD contract).
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantized_conv1x1(
+        &mut self,
+        name: impl Into<String>,
+        input: TensorId,
+        weight_q4: TensorId,
+        scale_zero: TensorId,
+        bias: Option<TensorId>,
+        group_size: QuantGroupSize,
+        act_scale: f32,
+        weight_global_scale: f32,
+        out_dtype: DType,
+    ) -> Result<TensorId, IrError> {
+        let inp_shape = self.get_tensor(input)?.shape;
+        let wt_shape = self.get_tensor(weight_q4)?.shape;
+        let out_shape = TensorShape::nchw(inp_shape.n, wt_shape.n, inp_shape.h, inp_shape.w);
+        let name = name.into();
+        let raw_out = self.push_tensor(
+            format!("{name}_out"),
+            out_shape,
+            out_dtype,
+            MemoryRole::Activation,
+            MemorySpace::H14Sram,
+            None,
+        )?;
+        let node_id = self.next_node_id();
+        self.nodes.push(H14Node {
+            id: node_id,
+            name: name.clone(),
+            op: H14Op::QuantizedMatMul(QuantizedMatMulOp {
+                form: MatMulForm::Conv1x1,
+                input,
+                weight_q4,
+                scale_zero,
+                output: raw_out,
+                group_size,
+                transpose_rhs: false,
+                act_scale,
+                weight_global_scale,
+                accumulate_fp32: true,
+            }),
+        });
+        if let Some(bias_id) = bias {
+            self.residual_add(
+                format!("{name}_bias"),
+                raw_out,
+                bias_id,
+                1.0,
+                1.0,
+                true,
+                out_dtype,
+            )
+        } else {
+            Ok(raw_out)
+        }
+    }
+
+    /// Append a W4A16/W4A8 `QuantizedMatMul` node in batched 2D `MatMul` form, optionally lowering
+    /// `bias` via an in-place broadcast `ResidualAdd` (preserving the 3-source `128 B` TD contract).
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantized_matmul(
+        &mut self,
+        name: impl Into<String>,
+        input: TensorId,
+        weight_q4: TensorId,
+        scale_zero: TensorId,
+        bias: Option<TensorId>,
+        group_size: QuantGroupSize,
+        transpose_rhs: bool,
+        act_scale: f32,
+        weight_global_scale: f32,
+        out_dtype: DType,
+    ) -> Result<TensorId, IrError> {
+        let inp_shape = self.get_tensor(input)?.shape;
+        let wt_shape = self.get_tensor(weight_q4)?.shape;
+        let out_n = if transpose_rhs { wt_shape.h } else { wt_shape.w };
+        let out_shape = TensorShape::nchw(inp_shape.n, inp_shape.c, inp_shape.h, out_n);
+        let name = name.into();
+        let raw_out = self.push_tensor(
+            format!("{name}_out"),
+            out_shape,
+            out_dtype,
+            MemoryRole::Activation,
+            MemorySpace::H14Sram,
+            None,
+        )?;
+        let node_id = self.next_node_id();
+        self.nodes.push(H14Node {
+            id: node_id,
+            name: name.clone(),
+            op: H14Op::QuantizedMatMul(QuantizedMatMulOp {
+                form: MatMulForm::MatMul,
+                input,
+                weight_q4,
+                scale_zero,
+                output: raw_out,
+                group_size,
+                transpose_rhs,
+                act_scale,
+                weight_global_scale,
+                accumulate_fp32: true,
+            }),
+        });
+        if let Some(bias_id) = bias {
+            self.residual_add(
+                format!("{name}_bias"),
+                raw_out,
+                bias_id,
+                1.0,
+                1.0,
+                true,
+                out_dtype,
+            )
+        } else {
+            Ok(raw_out)
+        }
+    }
+
     /// Mark an existing tensor as a graph output (DMA-out to `AneHostBo`).
     pub fn mark_output(&mut self, id: TensorId) -> Result<(), IrError> {
         let idx = id.0 as usize;
@@ -2284,6 +3364,8 @@ fn maybe_quantize(x: f32, dtype: DType, precision: EvalPrecision) -> f32 {
     match (precision, dtype) {
         (EvalPrecision::H14Fp16AccumFp32, DType::Fp16) => quantize_f32_to_f16(x),
         (EvalPrecision::H14Fp16AccumFp32, DType::Int8) => x.round().clamp(-128.0, 127.0),
+        (_, DType::Int4Sym) => x.round().clamp(-8.0, 7.0),
+        (_, DType::UInt4Asym) => x.round().clamp(0.0, 15.0),
         _ => x,
     }
 }
@@ -2452,6 +3534,8 @@ fn eval_single_op(
         H14Op::Softmax(sm) => eval_softmax_op(graph, sm, env, precision),
         H14Op::ResidualAdd(add) => eval_residual_add(graph, add, env, precision),
         H14Op::DepthwiseConv1d(dw) => eval_depthwise_conv1d(graph, dw, env, precision),
+        H14Op::FlashAttention(fa) => eval_flash_attention(graph, fa, env, precision),
+        H14Op::QuantizedMatMul(qm) => eval_quantized_matmul(graph, qm, env, precision),
     }
 }
 
@@ -2845,6 +3929,310 @@ fn eval_depthwise_conv1d(
                     };
                     let oi = out_desc.shape.flat_index(n, c, h, ow);
                     out[oi] = maybe_quantize(acc + b_val, out_desc.dtype, precision);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn eval_flash_attention(
+    graph: &H14Graph,
+    op: &FlashAttentionOp,
+    env: &BTreeMap<TensorId, Vec<f32>>,
+    precision: EvalPrecision,
+) -> Result<Vec<f32>, IrError> {
+    let q_desc = graph.require_tensor(op.q)?;
+    let k_desc = graph.require_tensor(op.k)?;
+    let out_desc = graph.require_tensor(op.output)?;
+    let q = env.get(&op.q).ok_or(IrError::MissingInputData(op.q))?;
+    let k = env.get(&op.k).ok_or(IrError::MissingInputData(op.k))?;
+    let v = env.get(&op.v).ok_or(IrError::MissingInputData(op.v))?;
+
+    let (b_cnt, h_q, s_q, d_head) = (
+        q_desc.shape.n,
+        q_desc.shape.c,
+        q_desc.shape.h,
+        q_desc.shape.w,
+    );
+    let h_kv = k_desc.shape.c;
+    let s_kv = k_desc.shape.h;
+    let gqa_ratio = h_q / h_kv;
+
+    let out_numel = out_desc
+        .shape
+        .numel()
+        .ok_or(IrError::SizeOverflow("FlashAttention output numel"))?;
+    let mut out = vec![0.0f32; out_numel];
+
+    match precision {
+        EvalPrecision::Fp32Reference => {
+            // Exact materialized f64 reference softmax((Q @ K^T) * scale + mask + alibi) @ V.
+            let scale_f64 = f64::from(op.scale);
+            let mut scores = vec![f64::NEG_INFINITY; s_kv];
+            let mut probs = vec![0.0f64; s_kv];
+
+            for b in 0..b_cnt {
+                for hq in 0..h_q {
+                    let hkv = hq / gqa_ratio;
+                    let slope = if op.alibi_slopes {
+                        flash_attention_alibi_slope(hq, h_q)
+                    } else {
+                        0.0
+                    };
+                    let q_head = (b * h_q + hq) * s_q * d_head;
+                    let kv_head = (b * h_kv + hkv) * s_kv * d_head;
+                    let o_head = q_head;
+
+                    for qi in 0..s_q {
+                        let q_abs = qi + s_kv.saturating_sub(s_q);
+                        let mut m_max = f64::NEG_INFINITY;
+                        for (kvi, slot) in scores.iter_mut().enumerate() {
+                            if flash_attention_is_masked(
+                                op.mask,
+                                qi,
+                                kvi,
+                                s_q,
+                                s_kv,
+                                op.window_or_chunk_size,
+                            ) {
+                                *slot = f64::NEG_INFINITY;
+                                continue;
+                            }
+                            let mut dot = 0.0f64;
+                            for r in 0..d_head {
+                                dot += f64::from(q[q_head + qi * d_head + r])
+                                    * f64::from(k[kv_head + kvi * d_head + r]);
+                            }
+                            let mut logit = dot * scale_f64;
+                            if op.alibi_slopes {
+                                logit -= slope * (q_abs.abs_diff(kvi) as f64);
+                            }
+                            *slot = logit;
+                            if logit > m_max {
+                                m_max = logit;
+                            }
+                        }
+
+                        if !m_max.is_finite() {
+                            for r in 0..d_head {
+                                out[o_head + qi * d_head + r] = 0.0;
+                            }
+                            continue;
+                        }
+
+                        let mut l_sum = 0.0f64;
+                        for (kvi, &sc) in scores.iter().enumerate() {
+                            if sc.is_finite() {
+                                let p = (sc - m_max).exp();
+                                probs[kvi] = p;
+                                l_sum += p;
+                            } else {
+                                probs[kvi] = 0.0;
+                            }
+                        }
+                        let inv_l = if l_sum > 0.0 { 1.0 / l_sum } else { 0.0 };
+                        for r in 0..d_head {
+                            let mut acc = 0.0f64;
+                            for (kvi, &p) in probs.iter().enumerate() {
+                                if p != 0.0 {
+                                    acc += p * f64::from(v[kv_head + kvi * d_head + r]);
+                                }
+                            }
+                            out[o_head + qi * d_head + r] = (acc * inv_l) as f32;
+                        }
+                    }
+                }
+            }
+        }
+        EvalPrecision::H14Fp16AccumFp32 => {
+            // Exact FlashAttention-2 online softmax with FP32 running (m_i, l_i, O_acc) and
+            // FP16-quantized P_tilde weights into the H14G FP16 MAC array (matching sim.rs 0 ULP).
+            let quantize_p = q_desc.dtype == DType::Fp16;
+            let mut s_row = vec![f32::NEG_INFINITY; s_kv];
+            let mut o_acc = vec![0.0f32; d_head];
+
+            for b in 0..b_cnt {
+                for hq in 0..h_q {
+                    let hkv = hq / gqa_ratio;
+                    let slope = if op.alibi_slopes {
+                        flash_attention_alibi_slope(hq, h_q) as f32
+                    } else {
+                        0.0
+                    };
+                    let q_head = (b * h_q + hq) * s_q * d_head;
+                    let kv_head = (b * h_kv + hkv) * s_kv * d_head;
+                    let o_head = q_head;
+
+                    for qi in 0..s_q {
+                        let q_abs = qi + s_kv.saturating_sub(s_q);
+                        let mut m_block = f32::NEG_INFINITY;
+                        for (kvi, slot) in s_row.iter_mut().enumerate() {
+                            if flash_attention_is_masked(
+                                op.mask,
+                                qi,
+                                kvi,
+                                s_q,
+                                s_kv,
+                                op.window_or_chunk_size,
+                            ) {
+                                *slot = f32::NEG_INFINITY;
+                                continue;
+                            }
+                            let mut dot = 0.0f32;
+                            for r in 0..d_head {
+                                dot += q[q_head + qi * d_head + r] * k[kv_head + kvi * d_head + r];
+                            }
+                            let mut logit = dot * op.scale;
+                            if op.alibi_slopes {
+                                logit -= slope * (q_abs.abs_diff(kvi) as f32);
+                            }
+                            *slot = logit;
+                            if logit > m_block {
+                                m_block = logit;
+                            }
+                        }
+
+                        o_acc.fill(0.0);
+                        let mut l_sum = 0.0f32;
+                        if m_block.is_finite() {
+                            for (kvi, &sc) in s_row.iter().enumerate() {
+                                if !sc.is_finite() {
+                                    continue;
+                                }
+                                let p_raw = (sc - m_block).exp();
+                                let p_mat = if quantize_p {
+                                    quantize_f32_to_f16(p_raw)
+                                } else {
+                                    p_raw
+                                };
+                                l_sum += p_mat;
+                                if p_mat != 0.0 {
+                                    for (r, acc_slot) in o_acc.iter_mut().enumerate() {
+                                        *acc_slot += p_mat * v[kv_head + kvi * d_head + r];
+                                    }
+                                }
+                            }
+                        }
+
+                        let inv_l = if l_sum > 0.0 { 1.0f32 / l_sum } else { 0.0f32 };
+                        for (r, &acc_val) in o_acc.iter().enumerate() {
+                            out[o_head + qi * d_head + r] =
+                                maybe_quantize(acc_val * inv_l, out_desc.dtype, precision);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn eval_quantized_matmul(
+    graph: &H14Graph,
+    op: &QuantizedMatMulOp,
+    env: &BTreeMap<TensorId, Vec<f32>>,
+    precision: EvalPrecision,
+) -> Result<Vec<f32>, IrError> {
+    let inp_desc = graph.require_tensor(op.input)?;
+    let wt_desc = graph.require_tensor(op.weight_q4)?;
+    let out_desc = graph.require_tensor(op.output)?;
+    let inp = env.get(&op.input).ok_or(IrError::MissingInputData(op.input))?;
+    let wt = env
+        .get(&op.weight_q4)
+        .ok_or(IrError::MissingInputData(op.weight_q4))?;
+    let sz = env
+        .get(&op.scale_zero)
+        .ok_or(IrError::MissingInputData(op.scale_zero))?;
+
+    let dims = op.extract_dims(graph)?;
+    let group_elems = op.group_size.resolve(dims.k);
+    let asym = wt_desc.dtype == DType::UInt4Asym;
+    let sz_planes = if asym { 2 } else { 1 };
+    let global_scale = op.act_scale * op.weight_global_scale;
+    let quant_w_f16 = precision == EvalPrecision::H14Fp16AccumFp32;
+
+    let out_numel = out_desc
+        .shape
+        .numel()
+        .ok_or(IrError::SizeOverflow("QuantizedMatMul output numel"))?;
+    let mut out = vec![0.0f32; out_numel];
+
+    let dequant_w = |q_raw: f32, n_idx: usize, k_idx: usize| -> f32 {
+        let g = k_idx / group_elems;
+        let q = if asym {
+            q_raw.round().clamp(0.0, 15.0)
+        } else {
+            q_raw.round().clamp(-8.0, 7.0)
+        };
+        let s = sz[g * sz_planes * dims.n + n_idx];
+        let neg_zp_s = if asym {
+            sz[(g * 2 + 1) * dims.n + n_idx]
+        } else {
+            0.0f32
+        };
+        let w = q * s + neg_zp_s;
+        if quant_w_f16 {
+            quantize_f32_to_f16(w)
+        } else {
+            w
+        }
+    };
+
+    match op.form {
+        MatMulForm::Conv1x1 => {
+            let b_cnt = inp_desc.shape.n;
+            let c_in = dims.k;
+            let c_out = dims.n;
+            let spatial = dims.m;
+
+            for b in 0..b_cnt {
+                for co in 0..c_out {
+                    let w_row = co * c_in;
+                    let out_plane = (b * c_out + co) * spatial;
+                    for s in 0..spatial {
+                        let mut acc = 0.0f32;
+                        for ci in 0..c_in {
+                            let x_val = inp[(b * c_in + ci) * spatial + s];
+                            let w_hat = dequant_w(wt[w_row + ci], co, ci);
+                            acc += x_val * w_hat;
+                        }
+                        out[out_plane + s] =
+                            maybe_quantize(acc * global_scale, out_desc.dtype, precision);
+                    }
+                }
+            }
+        }
+        MatMulForm::MatMul => {
+            let b_cnt = inp_desc.shape.n;
+            let h_cnt = inp_desc.shape.c;
+            let m = dims.m;
+            let k = dims.k;
+            let n = dims.n;
+
+            for b in 0..b_cnt {
+                for h in 0..h_cnt {
+                    let a_base = (b * h_cnt + h) * (m * k);
+                    let o_base = (b * h_cnt + h) * (m * n);
+                    for i in 0..m {
+                        for j in 0..n {
+                            let mut acc = 0.0f32;
+                            for p in 0..k {
+                                let a_val = inp[a_base + i * k + p];
+                                let q_raw = if op.transpose_rhs {
+                                    wt[j * k + p]
+                                } else {
+                                    wt[p * n + j]
+                                };
+                                let w_hat = dequant_w(q_raw, j, p);
+                                acc += a_val * w_hat;
+                            }
+                            out[o_base + i * n + j] =
+                                maybe_quantize(acc * global_scale, out_desc.dtype, precision);
+                        }
+                    }
                 }
             }
         }
@@ -3302,6 +4690,328 @@ mod tests {
             g.validate(),
             Err(IrError::InvalidAttribute {
                 op: "DepthwiseConv1d",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn int4_nibble_codec_and_sub_byte_alignment_are_bit_exact() {
+        // Signed Int4Sym [-8..=7] round-trip with both even and odd counts.
+        let sym_vals: Vec<f32> = (-8..=7).map(|v| v as f32).collect();
+        let packed_sym = pack_f32_slice_to_int4_le(&sym_vals, false);
+        assert_eq!(packed_sym.len(), 8);
+        assert_eq!(unpack_int4_le_to_f32(&packed_sym, 16, false).unwrap(), sym_vals);
+
+        let odd_sym = vec![-8.0, 7.0, -1.0];
+        let packed_odd = pack_f32_slice_to_int4_le(&odd_sym, false);
+        assert_eq!(packed_odd.len(), 2);
+        assert_eq!(packed_odd[1] >> 4, 0, "unused high nibble must be zero");
+        assert_eq!(unpack_int4_le_to_f32(&packed_odd, 3, false).unwrap(), odd_sym);
+
+        // Non-zero unused high nibble on odd element count MUST be rejected.
+        let mut bad_odd = packed_odd;
+        bad_odd[1] |= 0x50;
+        assert!(unpack_int4_le_to_f32(&bad_odd, 3, false).is_err());
+
+        // Unsigned UInt4Asym [0..=15] round-trip.
+        let asym_vals: Vec<f32> = (0..=15).map(|v| v as f32).collect();
+        let packed_asym = pack_f32_slice_to_int4_le(&asym_vals, true);
+        assert_eq!(packed_asym.len(), 8);
+        assert_eq!(
+            unpack_int4_le_to_f32(&packed_asym, 16, true).unwrap(),
+            asym_vals
+        );
+
+        // Whisper-Small W_ffn_up [3072, 768, 1, 1] Int4Sym packs with 0 B padding waste (exact 4x vs FP16).
+        let w_up = TensorShape::conv1x1_weight(3072, 768);
+        assert_eq!(w_up.ane_padded_bytes(DType::Fp16), Some(4_718_592));
+        assert_eq!(w_up.ane_padded_bytes(DType::Int4Sym), Some(1_179_648));
+        // Group-major scale_zero [1, 12, 1, 3072] FP16 has 0 B row-padding waste.
+        let sz = TensorShape::nchw(1, 12, 1, 3072);
+        assert_eq!(sz.ane_padded_bytes(DType::Fp16), Some(73_728));
+    }
+
+    #[test]
+    fn flash_attention_online_softmax_matches_fp32_across_masks_gqa_and_extreme_logits() {
+        // Test MHA causal, non-causal, sliding window, chunk causal, and 4:1 GQA + ALiBi.
+        let cases = [
+            (2, 2, 12, 12, 16, AttentionMaskKind::None, 0u16, false),
+            (2, 2, 12, 12, 16, AttentionMaskKind::Causal, 0u16, false),
+            (2, 2, 1, 16, 16, AttentionMaskKind::Causal, 0u16, false), // KV-cache decode S_q=1
+            (4, 4, 16, 16, 16, AttentionMaskKind::SlidingWindow, 5u16, false),
+            (4, 4, 16, 16, 16, AttentionMaskKind::ChunkCausal, 4u16, false),
+            (4, 1, 10, 14, 32, AttentionMaskKind::Causal, 0u16, true), // 4:1 GQA + ALiBi
+        ];
+
+        for (case_i, &(h_q, h_kv, s_q, s_kv, d, mask, win, alibi)) in cases.iter().enumerate() {
+            let mut b = H14GraphBuilder::new(format!("fa_case_{case_i}"));
+            let q = b
+                .input("q", TensorShape::nchw(1, h_q, s_q, d), DType::Fp16)
+                .unwrap();
+            let k = b
+                .input("k", TensorShape::nchw(1, h_kv, s_kv, d), DType::Fp16)
+                .unwrap();
+            let v = b
+                .input("v", TensorShape::nchw(1, h_kv, s_kv, d), DType::Fp16)
+                .unwrap();
+            let scale = 1.0 / (d as f32).sqrt();
+            let o = b
+                .flash_attention("fa", q, k, v, scale, mask, win, alibi, DType::Fp16)
+                .unwrap();
+            b.mark_output(o).unwrap();
+            let g = b.build().unwrap();
+
+            let mut inputs = BTreeMap::new();
+            inputs.insert(q, deterministic_weights_f32(0xFA01 + case_i as u64, h_q * s_q * d, 1.2));
+            inputs.insert(k, deterministic_weights_f32(0xFA21 + case_i as u64, h_kv * s_kv * d, 1.2));
+            inputs.insert(v, deterministic_weights_f32(0xFA41 + case_i as u64, h_kv * s_kv * d, 0.8));
+
+            let ref_env = eval_graph(&g, &inputs, EvalPrecision::Fp32Reference).unwrap();
+            let h14_env = eval_graph(&g, &inputs, EvalPrecision::H14Fp16AccumFp32).unwrap();
+            let m = compare_tensors_f32(&h14_env[&o], &ref_env[&o]).unwrap();
+            assert!(m.all_finite, "case {case_i} produced non-finite output");
+            assert!(
+                m.max_abs_err <= 2.5e-3,
+                "case {case_i} max_abs_err={} > 2.5e-3",
+                m.max_abs_err
+            );
+            assert!(
+                m.cosine_similarity >= 0.9999,
+                "case {case_i} cosine={} < 0.9999",
+                m.cosine_similarity
+            );
+        }
+
+        // Numerical stability stress test: extreme logits (~ +/- 200) must NOT overflow exp() to Inf/NaN.
+        let mut b = H14GraphBuilder::new("fa_extreme_logits");
+        let q = b
+            .input("q", TensorShape::nchw(1, 2, 8, 16), DType::Fp16)
+            .unwrap();
+        let k = b
+            .input("k", TensorShape::nchw(1, 2, 8, 16), DType::Fp16)
+            .unwrap();
+        let v = b
+            .input("v", TensorShape::nchw(1, 2, 8, 16), DType::Fp16)
+            .unwrap();
+        let o = b
+            .flash_attention(
+                "fa_big",
+                q,
+                k,
+                v,
+                1.0,
+                AttentionMaskKind::Causal,
+                0,
+                false,
+                DType::Fp16,
+            )
+            .unwrap();
+        b.mark_output(o).unwrap();
+        let g = b.build().unwrap();
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert(q, deterministic_weights_f32(0xE1, 2 * 8 * 16, 12.0));
+        inputs.insert(k, deterministic_weights_f32(0xE2, 2 * 8 * 16, 12.0));
+        inputs.insert(v, deterministic_weights_f32(0xE3, 2 * 8 * 16, 0.5));
+
+        let ref_env = eval_graph(&g, &inputs, EvalPrecision::Fp32Reference).unwrap();
+        let h14_env = eval_graph(&g, &inputs, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        let m = compare_tensors_f32(&h14_env[&o], &ref_env[&o]).unwrap();
+        assert!(m.all_finite, "extreme logits must remain finite");
+        assert!(m.max_abs_err <= 3e-3, "extreme logits max_abs={}", m.max_abs_err);
+    }
+
+    #[test]
+    fn quantized_matmul_int4_matches_naive_dequantized_matmul_bit_exact() {
+        for &(asym, group_enum, form, tr_rhs) in &[
+            (false, QuantGroupSize::G32, MatMulForm::MatMul, true),
+            (true, QuantGroupSize::G64, MatMulForm::MatMul, true),
+            (false, QuantGroupSize::G64, MatMulForm::MatMul, false),
+            (true, QuantGroupSize::G128, MatMulForm::Conv1x1, false),
+            (false, QuantGroupSize::PerChannel, MatMulForm::Conv1x1, false),
+        ] {
+            let (m_dim, n_dim, k_dim) = (6usize, 48usize, 128usize);
+            let g_elems = group_enum.resolve(k_dim);
+            let raw_w_nk = deterministic_weights_f32(0x9001, n_dim * k_dim, 0.4);
+            let (q4_nk, sz_data) =
+                quantize_weight_int4_grouped(&raw_w_nk, n_dim, k_dim, g_elems, asym).unwrap();
+            let dequant_nk_f16 =
+                dequantize_weight_int4_grouped(&q4_nk, &sz_data, n_dim, k_dim, g_elems, asym, true)
+                    .unwrap();
+            let dequant_nk_f32 =
+                dequantize_weight_int4_grouped(&q4_nk, &sz_data, n_dim, k_dim, g_elems, asym, false)
+                    .unwrap();
+
+            // Transpose `[N, K] -> [K, N]` when testing MatMul with transpose_rhs=false.
+            let transpose_nk_to_kn = |src: &[f32]| -> Vec<f32> {
+                let mut dst = vec![0.0f32; n_dim * k_dim];
+                for ni in 0..n_dim {
+                    for ki in 0..k_dim {
+                        dst[ki * n_dim + ni] = src[ni * k_dim + ki];
+                    }
+                }
+                dst
+            };
+
+            let q4_dtype = if asym {
+                DType::UInt4Asym
+            } else {
+                DType::Int4Sym
+            };
+            let sz_shape = TensorShape::nchw(1, k_dim / g_elems, if asym { 2 } else { 1 }, n_dim);
+
+            let (inp_shape, wt_shape, q4_store, dq_f16_store, dq_f32_store) = match form {
+                MatMulForm::Conv1x1 => (
+                    TensorShape::seq_channels(1, k_dim, m_dim),
+                    TensorShape::conv1x1_weight(n_dim, k_dim),
+                    q4_nk.clone(),
+                    dequant_nk_f16.clone(),
+                    dequant_nk_f32.clone(),
+                ),
+                MatMulForm::MatMul if tr_rhs => (
+                    TensorShape::matrix2d(m_dim, k_dim),
+                    TensorShape::matrix2d(n_dim, k_dim),
+                    q4_nk.clone(),
+                    dequant_nk_f16.clone(),
+                    dequant_nk_f32.clone(),
+                ),
+                MatMulForm::MatMul => (
+                    TensorShape::matrix2d(m_dim, k_dim),
+                    TensorShape::matrix2d(k_dim, n_dim),
+                    transpose_nk_to_kn(&q4_nk),
+                    transpose_nk_to_kn(&dequant_nk_f16),
+                    transpose_nk_to_kn(&dequant_nk_f32),
+                ),
+            };
+
+            let mut qb = H14GraphBuilder::new("qmm_test");
+            let qx = qb.input("x", inp_shape, DType::Fp16).unwrap();
+            let qw = qb.weight("w_q4", wt_shape, q4_dtype, Some(q4_store)).unwrap();
+            let qsz = qb.weight("sz", sz_shape, DType::Fp16, Some(sz_data)).unwrap();
+            let qy = match form {
+                MatMulForm::Conv1x1 => qb
+                    .quantized_conv1x1("qmm", qx, qw, qsz, None, group_enum, 1.0, 0.75, DType::Fp16)
+                    .unwrap(),
+                MatMulForm::MatMul => qb
+                    .quantized_matmul(
+                        "qmm", qx, qw, qsz, None, group_enum, tr_rhs, 1.0, 0.75, DType::Fp16,
+                    )
+                    .unwrap(),
+            };
+            qb.mark_output(qy).unwrap();
+            let qg = qb.build().unwrap();
+
+            // Build naive dequantized MatMul/Conv1x1 reference graphs (FP16 & FP32 weights).
+            let build_naive = |w_vals: Vec<f32>| -> (H14Graph, TensorId, TensorId) {
+                let mut nb = H14GraphBuilder::new("naive_mm");
+                let nx = nb.input("x", inp_shape, DType::Fp16).unwrap();
+                let nw = nb.weight("w", wt_shape, DType::Fp16, Some(w_vals)).unwrap();
+                let ny = match form {
+                    MatMulForm::Conv1x1 => {
+                        let out_id = nb.conv1x1("mm", nx, nw, None, DType::Fp16).unwrap();
+                        if let H14Op::MatMulConv1x1(ref mut mm) = nb.nodes[0].op {
+                            mm.weight_scale = 0.75;
+                        }
+                        out_id
+                    }
+                    MatMulForm::MatMul => nb
+                        .matmul("mm", nx, nw, None, tr_rhs, 0.75, DType::Fp16)
+                        .unwrap(),
+                };
+                nb.mark_output(ny).unwrap();
+                (nb.build().unwrap(), nx, ny)
+            };
+
+            let (ng_f16, nx16, ny16) = build_naive(dq_f16_store);
+            let (ng_f32, nx32, ny32) = build_naive(dq_f32_store);
+            let x_vals = deterministic_weights_f32(0xA11C, m_dim * k_dim, 0.9);
+
+            let mut q_in = BTreeMap::new();
+            q_in.insert(qx, x_vals.clone());
+            let mut n16_in = BTreeMap::new();
+            n16_in.insert(nx16, x_vals.clone());
+            let mut n32_in = BTreeMap::new();
+            n32_in.insert(nx32, x_vals);
+
+            // 1. Exact 0 ULP bit-exact parity in H14Fp16AccumFp32 vs naive dequantized FP16 matmul!
+            let q_h14 = eval_graph(&qg, &q_in, EvalPrecision::H14Fp16AccumFp32).unwrap();
+            let n_h14 = eval_graph(&ng_f16, &n16_in, EvalPrecision::H14Fp16AccumFp32).unwrap();
+            let m16 = compare_tensors_f32(&q_h14[&qy], &n_h14[&ny16]).unwrap();
+            assert_eq!(m16.max_abs_err, 0.0, "H14 W4A16 must match naive dequant bit-for-bit");
+            assert_eq!(m16.max_f16_ulp, 0);
+
+            // 2. Exact 0.0 parity in Fp32Reference vs naive dequantized FP32 matmul!
+            let q_f32 = eval_graph(&qg, &q_in, EvalPrecision::Fp32Reference).unwrap();
+            let n_f32 = eval_graph(&ng_f32, &n32_in, EvalPrecision::Fp32Reference).unwrap();
+            let m32 = compare_tensors_f32(&q_f32[&qy], &n_f32[&ny32]).unwrap();
+            assert_eq!(m32.max_abs_err, 0.0, "FP32 W4A16 must match naive dequant bit-for-bit");
+        }
+    }
+
+    #[test]
+    fn flash_attention_and_quantized_matmul_validators_reject_bad_configs() {
+        // FlashAttention rejects non-multiple-of-16 d_head and causal S_q > S_kv.
+        let mut b = H14GraphBuilder::new("bad_fa");
+        let q = b.input("q", TensorShape::nchw(1, 2, 8, 12), DType::Fp16).unwrap();
+        let k = b.input("k", TensorShape::nchw(1, 2, 8, 12), DType::Fp16).unwrap();
+        let v = b.input("v", TensorShape::nchw(1, 2, 8, 12), DType::Fp16).unwrap();
+        let o = b
+            .flash_attention("fa", q, k, v, 0.25, AttentionMaskKind::None, 0, false, DType::Fp16)
+            .unwrap();
+        b.mark_output(o).unwrap();
+        assert!(matches!(
+            b.build(),
+            Err(IrError::InvalidAttribute {
+                op: "FlashAttention",
+                ..
+            })
+        ));
+
+        let mut b2 = H14GraphBuilder::new("bad_fa_causal");
+        let q2 = b2.input("q", TensorShape::nchw(1, 2, 16, 16), DType::Fp16).unwrap();
+        let k2 = b2.input("k", TensorShape::nchw(1, 2, 8, 16), DType::Fp16).unwrap();
+        let v2 = b2.input("v", TensorShape::nchw(1, 2, 8, 16), DType::Fp16).unwrap();
+        let o2 = b2
+            .flash_attention("fa", q2, k2, v2, 0.25, AttentionMaskKind::Causal, 0, false, DType::Fp16)
+            .unwrap();
+        b2.mark_output(o2).unwrap();
+        assert!(matches!(
+            b2.build(),
+            Err(IrError::InvalidAttribute {
+                op: "FlashAttention",
+                ..
+            })
+        ));
+
+        // QuantizedMatMul rejects K not divisible by group_size and mismatched scale_zero shape.
+        let mut b3 = H14GraphBuilder::new("bad_qmm");
+        let x = b3.input("x", TensorShape::matrix2d(4, 48), DType::Fp16).unwrap();
+        let w = b3
+            .weight("w", TensorShape::matrix2d(16, 48), DType::Int4Sym, None)
+            .unwrap();
+        let sz = b3
+            .weight("sz", TensorShape::nchw(1, 1, 1, 16), DType::Fp16, None)
+            .unwrap();
+        let y = b3
+            .quantized_matmul(
+                "qmm",
+                x,
+                w,
+                sz,
+                None,
+                QuantGroupSize::G64,
+                true,
+                1.0,
+                1.0,
+                DType::Fp16,
+            )
+            .unwrap();
+        b3.mark_output(y).unwrap();
+        assert!(matches!(
+            b3.build(),
+            Err(IrError::InvalidAttribute {
+                op: "QuantizedMatMul",
                 ..
             })
         ));

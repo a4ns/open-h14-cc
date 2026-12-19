@@ -28,6 +28,8 @@
 //! - **Safety & isolation guardrails:** Zero external crates, `100%` safe Rust (zero `unsafe`),
 //!   and NEVER loads, probes, or unblacklists `ane_t6021`.
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 use core::mem::size_of;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,11 +48,13 @@ use ane_abi::{
 };
 
 use crate::h14_ir::{
-    ActivationApprox, ActivationKind, ActivationOp, DType, DepthwiseConv1dOp, EvalPrecision,
-    H14_SRAM_ALIGN_BYTES, H14Graph, H14Node, H14Op, IrError, LayerNormOp, MatMulConv1x1Op,
-    MatMulForm, MemoryRole, MemorySpace, NodeId, OpOpcode, ResidualAddOp, SoftmaxOp, TensorAxis,
+    ActivationApprox, ActivationKind, ActivationOp, AttentionMaskKind, DType, DepthwiseConv1dOp,
+    EvalPrecision, FlashAttentionOp, H14_CHANNEL_TILE_MIN, H14_SRAM_ALIGN_BYTES, H14Graph,
+    H14Node, H14Op, IrError, LayerNormOp, MatMulConv1x1Op, MatMulForm, MemoryRole, MemorySpace,
+    NodeId, OpOpcode, QuantGroupSize, QuantizedMatMulOp, ResidualAddOp, SoftmaxOp, TensorAxis,
     TensorDesc, TensorId, TensorShape, align_up, checked_align_up, eval_graph,
-    pack_f32_slice_to_f16_le, unpack_f16_le_to_f32,
+    flash_attention_scratch_layout, pack_f32_slice_to_f16_le, pack_f32_slice_to_int4_le,
+    unpack_f16_le_to_f32, unpack_int4_le_to_f32,
 };
 use crate::tile_scheduler::{
     BufferKind, H14_HARD_SRAM_LIMIT_BYTES, OperandSlot, ScheduleError, ScheduledTile,
@@ -1026,6 +1030,209 @@ impl H14TaskDescriptor {
                     });
                 }
             }
+            OpOpcode::FlashAttention => {
+                // subop_flags: [1:0]=mask, [2]=fp32_acc, [3]=first_kv, [4]=last_kv, [5]=gqa, [6]=alibi, [7]=0.
+                if (self.subop_flags & !0x7f) != 0 {
+                    return Err(HwxError::NonZeroReservedField(
+                        "td.subop_flags(FlashAttention)",
+                    ));
+                }
+                let Some(mask) = AttentionMaskKind::from_u8(self.subop_flags & 0x03) else {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "invalid FlashAttention AttentionMaskKind".to_string(),
+                    });
+                };
+                if (self.subop_flags & (1 << 2)) == 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "FlashAttention requires accumulate_fp32=1".to_string(),
+                    });
+                }
+                if self.src1_tensor_id == HWX_NO_ID || self.src2_tensor_id == HWX_NO_ID {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "FlashAttention requires K (src1) and V (src2) tensor IDs"
+                            .to_string(),
+                    });
+                }
+                if !matches!(self.input_dtype, DType::Fp16 | DType::Fp32)
+                    || !matches!(self.output_dtype, DType::Fp16 | DType::Fp32)
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "FlashAttention dtypes ({:?} -> {:?}) must be Fp16 or Fp32",
+                            self.input_dtype, self.output_dtype
+                        ),
+                    });
+                }
+                let scale = f32::from_bits(self.param0_bits);
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!("FlashAttention scale={scale} must be finite > 0"),
+                    });
+                }
+                let h_kv = ((self.param1_bits >> 16) & 0xffff) as usize;
+                let win_chunk = (self.param1_bits & 0xffff) as u16;
+                let h_q = self.dim_c as usize;
+                let d_head = self.dim_w as usize;
+                let s_kv = self.aux_k_or_stride as usize;
+                if h_kv == 0 || h_q < h_kv || !h_q.is_multiple_of(h_kv) {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!("FlashAttention invalid head counts H_q={h_q}, H_kv={h_kv}"),
+                    });
+                }
+                let is_gqa = (self.subop_flags & (1 << 5)) != 0;
+                if is_gqa != (h_q != h_kv) {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "FlashAttention is_gqa flag mismatches H_q != H_kv".to_string(),
+                    });
+                }
+                let needs_win = matches!(
+                    mask,
+                    AttentionMaskKind::SlidingWindow | AttentionMaskKind::ChunkCausal
+                );
+                if needs_win != (win_chunk > 0) {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "FlashAttention window_or_chunk_size={win_chunk} mismatches mask {mask:?}"
+                        ),
+                    });
+                }
+                if d_head == 0 || d_head > 256 || !d_head.is_multiple_of(H14_CHANNEL_TILE_MIN) {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "FlashAttention d_head={d_head} must be multiple of {H14_CHANNEL_TILE_MIN} in 16..=256"
+                        ),
+                    });
+                }
+                if s_kv == 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "FlashAttention aux_k_or_stride (S_kv) must be > 0".to_string(),
+                    });
+                }
+                if matches!(
+                    mask,
+                    AttentionMaskKind::Causal | AttentionMaskKind::SlidingWindow
+                ) && (self.dim_h as usize) > s_kv
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "FlashAttention {mask:?} requires S_q ({}) <= S_kv ({s_kv})",
+                            self.dim_h
+                        ),
+                    });
+                }
+                // Verify scratchpad holds at least the minimum of full vs tiled online-softmax layout.
+                let batch = self.dim_n as usize;
+                let s_q = self.dim_h as usize;
+                let full_sc = batch
+                    .checked_mul(h_q)
+                    .and_then(|bh| flash_attention_scratch_layout(bh, s_q, s_kv, d_head))
+                    .map(|l| l.total_bytes);
+                let eff_br = (self.tile_m_len as usize).min(s_q).max(1);
+                let eff_hg = (self.tile_n_len as usize).min(h_q).max(1);
+                let eff_bc = (self.tile_k_len as usize).min(s_kv).max(1);
+                let tile_sc = batch
+                    .checked_mul(eff_hg)
+                    .and_then(|bh| flash_attention_scratch_layout(bh, eff_br, eff_bc, d_head))
+                    .map(|l| l.total_bytes);
+                let min_sc = match (full_sc, tile_sc) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => {
+                        return Err(HwxError::BoundsExceeded {
+                            context: "td.flash_attn.scratch",
+                            value: u64::MAX,
+                            limit: H14_SRAM_BYTES as u64,
+                        });
+                    }
+                };
+                if (self.scratch_sram_bytes as usize) < min_sc {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "FlashAttention scratch_sram_bytes={} < required minimum {min_sc}",
+                            self.scratch_sram_bytes
+                        ),
+                    });
+                }
+            }
+            OpOpcode::QuantizedMatMul => {
+                // subop_flags: [0]=form, [1]=tr_rhs, [2]=asym4, [4:3]=group_size, [5]=fp32_acc, [6]=partial, [7]=last_k.
+                if MatMulForm::from_u8(self.subop_flags & 0x01).is_none() {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "invalid QuantizedMatMul MatMulForm".to_string(),
+                    });
+                }
+                let Some(group_size) = QuantGroupSize::from_u8((self.subop_flags >> 3) & 0x03)
+                else {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "invalid QuantizedMatMul QuantGroupSize".to_string(),
+                    });
+                };
+                if (self.subop_flags & (1 << 5)) == 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "QuantizedMatMul requires accumulate_fp32=1".to_string(),
+                    });
+                }
+                if self.src1_tensor_id == HWX_NO_ID || self.src2_tensor_id == HWX_NO_ID {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "QuantizedMatMul requires weight_q4 (src1) and scale_zero (src2)"
+                            .to_string(),
+                    });
+                }
+                if !matches!(self.input_dtype, DType::Fp16 | DType::Int8)
+                    || !matches!(self.output_dtype, DType::Fp16 | DType::Fp32)
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "QuantizedMatMul dtypes ({:?} -> {:?}) invalid for W4A16/W4A8",
+                            self.input_dtype, self.output_dtype
+                        ),
+                    });
+                }
+                let act_scale = f32::from_bits(self.param0_bits);
+                let weight_global_scale = f32::from_bits(self.param1_bits);
+                if !act_scale.is_finite() || act_scale <= 0.0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!("QuantizedMatMul act_scale={act_scale} must be finite > 0"),
+                    });
+                }
+                if !weight_global_scale.is_finite() || weight_global_scale == 0.0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "QuantizedMatMul weight_global_scale={weight_global_scale} must be finite non-zero"
+                        ),
+                    });
+                }
+                let k = self.aux_k_or_stride as usize;
+                let g = group_size.resolve(k);
+                if k == 0 || !k.is_multiple_of(2) || g == 0 || !k.is_multiple_of(g) {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "QuantizedMatMul K={k} must be even > 0 and divisible by group_size={g}"
+                        ),
+                    });
+                }
+            }
         }
 
         // Verify every present operand's minimum required SRAM span fits strictly within 32 MiB.
@@ -1278,6 +1485,156 @@ impl H14TaskDescriptor {
                     (self.src2_tensor_id != HWX_NO_ID).then_some(H14_SRAM_ALIGN_BYTES as u64);
                 Ok((src0_span, src1_span, src2_span, dst_span))
             }
+            OpOpcode::FlashAttention => {
+                let batch = out_shape.n;
+                let h_q = out_shape.c;
+                let s_q = out_shape.h;
+                let d_head = out_shape.w;
+                let s_kv = (self.aux_k_or_stride as usize).max(1);
+                let h_kv = (((self.param1_bits >> 16) & 0xffff) as usize).max(1);
+                let gqa_ratio = (h_q / h_kv).max(1);
+
+                let cur_br = tm.min(s_q).max(1);
+                let cur_hg = tn.min(h_q).max(1);
+                let cur_hkv = (cur_hg / gqa_ratio).max(1);
+                let cur_bc = tk.min(s_kv).max(1);
+
+                let q_full = out_shape.ane_padded_bytes(self.input_dtype);
+                let q_tile = TensorShape::nchw(batch, cur_hg, cur_br, d_head)
+                    .ane_padded_bytes(self.input_dtype);
+                let src0_span = min_span(&[q_full, q_tile], "td.fa.src0_span")?;
+
+                // K/V may be Int8 or Fp16 (or Fp32 when Q is Fp32); use minimum valid elem dtype.
+                let min_kv_dtype = if self.input_dtype == DType::Fp32 {
+                    DType::Fp32
+                } else {
+                    DType::Int8
+                };
+                let kv_full = TensorShape::nchw(batch, h_kv, s_kv, d_head)
+                    .ane_padded_bytes(min_kv_dtype);
+                let kv_tile = TensorShape::nchw(batch, cur_hkv, cur_bc, d_head)
+                    .ane_padded_bytes(min_kv_dtype);
+                let kv_span = min_span(&[kv_full, kv_tile], "td.fa.kv_span")?;
+
+                let dst_tile = TensorShape::nchw(batch, cur_hg, cur_br, d_head)
+                    .ane_padded_bytes(self.output_dtype);
+                let dst_span = min_span(&[Some(full_out_bytes), dst_tile], "td.fa.dst_span")?;
+                Ok((src0_span, Some(kv_span), Some(kv_span), dst_span))
+            }
+            OpOpcode::QuantizedMatMul => {
+                let is_conv1x1 = (self.subop_flags & 0x01) == 0;
+                let asym = (self.subop_flags & (1 << 2)) != 0;
+                let sz_planes = if asym { 2 } else { 1 };
+                let group_size =
+                    QuantGroupSize::from_u8((self.subop_flags >> 3) & 0x03).unwrap_or(QuantGroupSize::G64);
+                let batch = if is_conv1x1 {
+                    out_shape.n
+                } else {
+                    out_shape
+                        .n
+                        .checked_mul(out_shape.c)
+                        .ok_or(HwxError::BoundsExceeded {
+                            context: "td.qmm.batch",
+                            value: u64::MAX,
+                            limit: usize::MAX as u64,
+                        })?
+                };
+                let m_full = if is_conv1x1 {
+                    out_shape
+                        .h
+                        .checked_mul(out_shape.w)
+                        .ok_or(HwxError::BoundsExceeded {
+                            context: "td.qmm.m_full",
+                            value: u64::MAX,
+                            limit: usize::MAX as u64,
+                        })?
+                } else {
+                    out_shape.h
+                };
+                let n_full = if is_conv1x1 { out_shape.c } else { out_shape.w };
+                let k_full = (self.aux_k_or_stride as usize).max(2);
+                let cur_m = tm.min(m_full).max(1);
+                let cur_n = tn.min(n_full).max(1);
+                let cur_k = tk.min(k_full).max(1);
+
+                let dst_tile =
+                    TensorShape::nchw(batch, 1, cur_m, cur_n).ane_padded_bytes(self.output_dtype);
+                let dst_fused_w = TensorShape::nchw(
+                    out_shape.n,
+                    out_shape.c,
+                    out_shape.h,
+                    out_shape.w.min(tm).max(1),
+                )
+                .ane_padded_bytes(self.output_dtype);
+                let dst_fused_h = TensorShape::nchw(
+                    out_shape.n,
+                    out_shape.c,
+                    out_shape.h.min(tm).max(1),
+                    out_shape.w,
+                )
+                .ane_padded_bytes(self.output_dtype);
+                let dst_span = min_span(
+                    &[Some(full_out_bytes), dst_tile, dst_fused_w, dst_fused_h],
+                    "td.qmm.dst_span",
+                )?;
+
+                let src0_tile =
+                    TensorShape::nchw(batch, 1, cur_m, cur_k).ane_padded_bytes(self.input_dtype);
+                let src0_span = if is_conv1x1 {
+                    let src0_full =
+                        TensorShape::nchw(out_shape.n, k_full, out_shape.h, out_shape.w)
+                            .ane_padded_bytes(self.input_dtype);
+                    let src0_fused_w = TensorShape::nchw(
+                        out_shape.n,
+                        k_full,
+                        out_shape.h,
+                        out_shape.w.min(tm).max(1),
+                    )
+                    .ane_padded_bytes(self.input_dtype);
+                    let src0_fused_h = TensorShape::nchw(
+                        out_shape.n,
+                        k_full,
+                        out_shape.h.min(tm).max(1),
+                        out_shape.w,
+                    )
+                    .ane_padded_bytes(self.input_dtype);
+                    min_span(
+                        &[src0_full, src0_tile, src0_fused_w, src0_fused_h],
+                        "td.qmm.src0_span",
+                    )?
+                } else {
+                    let src0_full =
+                        TensorShape::nchw(out_shape.n, out_shape.c, out_shape.h, k_full)
+                            .ane_padded_bytes(self.input_dtype);
+                    let src0_fused_h = TensorShape::nchw(
+                        out_shape.n,
+                        out_shape.c,
+                        out_shape.h.min(tm).max(1),
+                        k_full,
+                    )
+                    .ane_padded_bytes(self.input_dtype);
+                    min_span(&[src0_full, src0_tile, src0_fused_h], "td.qmm.src0_span")?
+                };
+
+                let q4_dt = if asym { DType::UInt4Asym } else { DType::Int4Sym };
+                let src1_full = TensorShape::conv1x1_weight(n_full, k_full).ane_padded_bytes(q4_dt);
+                let src1_tile = TensorShape::nchw(1, 1, cur_n, cur_k).ane_padded_bytes(q4_dt);
+                let src1_span = Some(min_span(&[src1_full, src1_tile], "td.qmm.src1_span")?);
+
+                let g = group_size.resolve(k_full).max(1);
+                let full_groups = (k_full / g).max(1);
+                let tile_groups = match group_size {
+                    QuantGroupSize::PerChannel => 1,
+                    _ => (cur_k / g).max(1),
+                };
+                let sz_full = TensorShape::nchw(1, full_groups, sz_planes, n_full)
+                    .ane_padded_bytes(DType::Fp16);
+                let sz_tile = TensorShape::nchw(1, tile_groups, sz_planes, cur_n)
+                    .ane_padded_bytes(DType::Fp16);
+                let src2_span = Some(min_span(&[sz_full, sz_tile], "td.qmm.src2_span")?);
+
+                Ok((src0_span, src1_span, src2_span, dst_span))
+            }
         }
     }
 
@@ -1340,6 +1697,31 @@ impl H14TaskDescriptor {
                 dilation: self.param1_bits as usize,
                 causal: (self.subop_flags & (1 << 2)) != 0,
                 accumulate_fp32: (self.subop_flags & (1 << 0)) != 0,
+            }),
+            OpOpcode::FlashAttention => H14Op::FlashAttention(FlashAttentionOp {
+                q: TensorId(self.src0_tensor_id),
+                k: TensorId(self.src1_tensor_id),
+                v: TensorId(self.src2_tensor_id),
+                output: TensorId(self.dst_tensor_id),
+                scale: f32::from_bits(self.param0_bits),
+                mask: AttentionMaskKind::from_u8(self.subop_flags & 0x03)
+                    .unwrap_or(AttentionMaskKind::None),
+                window_or_chunk_size: (self.param1_bits & 0xffff) as u16,
+                accumulate_fp32: (self.subop_flags & (1 << 2)) != 0,
+                alibi_slopes: (self.subop_flags & (1 << 6)) != 0,
+            }),
+            OpOpcode::QuantizedMatMul => H14Op::QuantizedMatMul(QuantizedMatMulOp {
+                form: MatMulForm::from_u8(self.subop_flags & 0x01).unwrap_or(MatMulForm::Conv1x1),
+                input: TensorId(self.src0_tensor_id),
+                weight_q4: TensorId(self.src1_tensor_id),
+                scale_zero: TensorId(self.src2_tensor_id),
+                output: TensorId(self.dst_tensor_id),
+                group_size: QuantGroupSize::from_u8((self.subop_flags >> 3) & 0x03)
+                    .unwrap_or(QuantGroupSize::G64),
+                transpose_rhs: (self.subop_flags & (1 << 1)) != 0,
+                act_scale: f32::from_bits(self.param0_bits),
+                weight_global_scale: f32::from_bits(self.param1_bits),
+                accumulate_fp32: (self.subop_flags & (1 << 5)) != 0,
             }),
         };
         Ok(op)
@@ -1885,9 +2267,7 @@ impl DecodedHwx {
             TileStrategy::FusedSpatial(TensorAxis::W)
         } else if (flags & PROP_FLAG_STRATEGY_FUSED_H) != 0 {
             TileStrategy::FusedSpatial(TensorAxis::H)
-        } else if (flags & PROP_FLAG_STRATEGY_PER_OP_3D) != 0 {
-            TileStrategy::PerOp3d
-        } else if (flags & PROP_FLAG_IS_TILED) != 0 {
+        } else if (flags & (PROP_FLAG_STRATEGY_PER_OP_3D | PROP_FLAG_IS_TILED)) != 0 {
             TileStrategy::PerOp3d
         } else {
             TileStrategy::Untiled
@@ -2875,6 +3255,82 @@ fn lower_one_node_td(
                 checked_u32(dw.kernel_size, "td.dw_kernel_size")?,
                 param0,
                 checked_u32(dw.dilation, "td.dw_dilation")?,
+            )
+        }
+        H14Op::FlashAttention(fa) => {
+            let q_desc = graph.require_tensor(fa.q)?;
+            let k_desc = graph.require_tensor(fa.k)?;
+            let h_q = q_desc.shape.c;
+            let h_kv = k_desc.shape.c;
+            let s_kv = k_desc.shape.h;
+            let is_first_kv = match strategy {
+                TileStrategy::PerOp3d => tile.k_range.start == 0,
+                TileStrategy::Untiled | TileStrategy::FusedSpatial(_) => true,
+            };
+            let is_last_kv = match strategy {
+                TileStrategy::PerOp3d => tile.k_range.end() == s_kv,
+                TileStrategy::Untiled | TileStrategy::FusedSpatial(_) => true,
+            };
+            let mut flags = (fa.mask as u8) & 0x03;
+            if fa.accumulate_fp32 {
+                flags |= 1 << 2;
+            }
+            if is_first_kv {
+                flags |= 1 << 3;
+            }
+            if is_last_kv {
+                flags |= 1 << 4;
+            }
+            if h_q != h_kv {
+                flags |= 1 << 5;
+            }
+            if fa.alibi_slopes {
+                flags |= 1 << 6;
+            }
+            let h_kv_u16 = checked_u16(h_kv, "td.flash_attn.h_kv")?;
+            let param1 = (u32::from(h_kv_u16) << 16) | u32::from(fa.window_or_chunk_size);
+            (
+                fa.q,
+                Some(fa.k),
+                Some(fa.v),
+                flags,
+                checked_u32(s_kv, "td.flash_attn.s_kv")?,
+                fa.scale.to_bits(),
+                param1,
+            )
+        }
+        H14Op::QuantizedMatMul(qm) => {
+            let dims = qm.extract_dims(graph)?;
+            let wt_desc = graph.require_tensor(qm.weight_q4)?;
+            let is_last_k = match strategy {
+                TileStrategy::PerOp3d => tile.k_range.end() == dims.k,
+                TileStrategy::Untiled | TileStrategy::FusedSpatial(_) => true,
+            };
+            let mut flags = (qm.form as u8) & 0x01;
+            if qm.transpose_rhs {
+                flags |= 1 << 1;
+            }
+            if wt_desc.dtype == DType::UInt4Asym {
+                flags |= 1 << 2;
+            }
+            flags |= ((qm.group_size as u8) & 0x03) << 3;
+            if qm.accumulate_fp32 {
+                flags |= 1 << 5;
+            }
+            if tile.accumulate_partial {
+                flags |= 1 << 6;
+            }
+            if is_last_k {
+                flags |= 1 << 7;
+            }
+            (
+                qm.input,
+                Some(qm.weight_q4),
+                Some(qm.scale_zero),
+                flags,
+                checked_u32(dims.k, "td.qmm.k")?,
+                qm.act_scale.to_bits(),
+                qm.weight_global_scale.to_bits(),
             )
         }
     };
@@ -4197,6 +4653,297 @@ fn validate_decoded_td_against_tile(
                 }
             }
         }
+        OpOpcode::FlashAttention => {
+            let k_rec = src1_rec.ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: "FlashAttention missing src1 K tensor".to_string(),
+            })?;
+            let v_rec = src2_rec.ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: "FlashAttention missing src2 V tensor".to_string(),
+            })?;
+            let (batch, h_q, s_q, d_head) = (
+                src0_rec.shape.n,
+                src0_rec.shape.c,
+                src0_rec.shape.h,
+                src0_rec.shape.w,
+            );
+            let h_kv = ((td.param1_bits >> 16) & 0xffff) as usize;
+            let s_kv = td.aux_k_or_stride as usize;
+            if dst_rec.shape != src0_rec.shape
+                || k_rec.shape != TensorShape::nchw(batch, h_kv, s_kv, d_head)
+                || v_rec.shape != k_rec.shape
+                || k_rec.dtype != v_rec.dtype
+            {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "FlashAttention tensor shapes or KV dtypes inconsistent with Generic section".to_string(),
+                });
+            }
+            let kv_dtype_ok = match src0_rec.dtype {
+                DType::Fp16 => matches!(k_rec.dtype, DType::Fp16 | DType::Int8),
+                DType::Fp32 => k_rec.dtype == DType::Fp32,
+                _ => false,
+            };
+            if !kv_dtype_ok {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "FlashAttention KV dtype {:?} incompatible with Q dtype {:?}",
+                        k_rec.dtype, src0_rec.dtype
+                    ),
+                });
+            }
+            let gqa_ratio = h_q / h_kv;
+            let is_first_kv = (td.subop_flags & (1 << 3)) != 0;
+            let is_last_kv = (td.subop_flags & (1 << 4)) != 0;
+            match strategy {
+                TileStrategy::PerOp3d => {
+                    check_range(td.tile_m_start, td.tile_m_len, s_q, "td.fa.q")?;
+                    check_range(td.tile_n_start, td.tile_n_len, h_q, "td.fa.h")?;
+                    let kv_end = check_range(td.tile_k_start, td.tile_k_len, s_kv, "td.fa.kv")?;
+                    if !(td.tile_n_start as usize).is_multiple_of(gqa_ratio)
+                        || !(td.tile_n_len as usize).is_multiple_of(gqa_ratio)
+                    {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: idx,
+                            detail: format!(
+                                "FlashAttention head tile {}..+{} not aligned to gqa_ratio={gqa_ratio}",
+                                td.tile_n_start, td.tile_n_len
+                            ),
+                        });
+                    }
+                    if is_first_kv != (td.tile_k_start == 0) {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: idx,
+                            detail: "FlashAttention is_first_kv flag mismatches tile_k_start == 0"
+                                .to_string(),
+                        });
+                    }
+                    if is_last_kv != (kv_end == s_kv as u64) {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: idx,
+                            detail: "FlashAttention is_last_kv flag mismatches tile_k_end == S_kv"
+                                .to_string(),
+                        });
+                    }
+                    if (!is_first_kv) != tile.accumulate_partial {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: idx,
+                            detail: format!(
+                                "FlashAttention !is_first_kv ({}) mismatches tile.accumulate_partial ({})",
+                                !is_first_kv, tile.accumulate_partial
+                            ),
+                        });
+                    }
+                    let bh_g = batch.saturating_mul(td.tile_n_len as usize);
+                    let req = flash_attention_scratch_layout(
+                        bh_g,
+                        td.tile_m_len as usize,
+                        td.tile_k_len as usize,
+                        d_head,
+                    )
+                    .ok_or(HwxError::BoundsExceeded {
+                        context: "td.fa.scratch",
+                        value: u64::MAX,
+                        limit: H14_HARD_SRAM_LIMIT_BYTES as u64,
+                    })?
+                    .total_bytes;
+                    if (td.scratch_sram_bytes as usize) < req {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: idx,
+                            detail: format!(
+                                "FlashAttention tile scratch {} B < required {req} B",
+                                td.scratch_sram_bytes
+                            ),
+                        });
+                    }
+                }
+                TileStrategy::Untiled => {
+                    if !is_first_kv || !is_last_kv {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: idx,
+                            detail: "Untiled FlashAttention must set both is_first_kv and is_last_kv"
+                                .to_string(),
+                        });
+                    }
+                    let bh = batch.saturating_mul(h_q);
+                    let req = flash_attention_scratch_layout(bh, s_q, s_kv, d_head)
+                        .ok_or(HwxError::BoundsExceeded {
+                            context: "td.fa.untiled_scratch",
+                            value: u64::MAX,
+                            limit: H14_HARD_SRAM_LIMIT_BYTES as u64,
+                        })?
+                        .total_bytes;
+                    if (td.scratch_sram_bytes as usize) < req {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: idx,
+                            detail: format!(
+                                "Untiled FlashAttention scratch {} B < required {req} B",
+                                td.scratch_sram_bytes
+                            ),
+                        });
+                    }
+                }
+                TileStrategy::FusedSpatial(_) => {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "FlashAttention does not support FusedSpatial tiling".to_string(),
+                    });
+                }
+            }
+        }
+        OpOpcode::QuantizedMatMul => {
+            let wt_rec = src1_rec.ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: "QuantizedMatMul missing src1 weight_q4 tensor".to_string(),
+            })?;
+            let sz_rec = src2_rec.ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: "QuantizedMatMul missing src2 scale_zero tensor".to_string(),
+            })?;
+            let is_conv1x1 = (td.subop_flags & 0x01) == 0;
+            let transpose_rhs = (td.subop_flags & (1 << 1)) != 0;
+            let asym = (td.subop_flags & (1 << 2)) != 0;
+            let group_size = QuantGroupSize::from_u8((td.subop_flags >> 3) & 0x03).ok_or_else(
+                || HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "invalid QuantizedMatMul QuantGroupSize".to_string(),
+                },
+            )?;
+            let expected_q4 = if asym { DType::UInt4Asym } else { DType::Int4Sym };
+            if wt_rec.dtype != expected_q4 || sz_rec.dtype != DType::Fp16 {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "QuantizedMatMul dtypes mismatch: wt={:?} (exp {:?}), sz={:?} (exp Fp16)",
+                        wt_rec.dtype, expected_q4, sz_rec.dtype
+                    ),
+                });
+            }
+            let (m_full, n_full, k_full) = if is_conv1x1 {
+                if wt_rec.shape.c != src0_rec.shape.c
+                    || wt_rec.shape.h != 1
+                    || wt_rec.shape.w != 1
+                    || dst_rec.shape
+                        != TensorShape::nchw(
+                            src0_rec.shape.n,
+                            wt_rec.shape.n,
+                            src0_rec.shape.h,
+                            src0_rec.shape.w,
+                        )
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "QuantizedConv1x1 tensor shapes inconsistent with Generic section"
+                            .to_string(),
+                    });
+                }
+                let m_full =
+                    src0_rec
+                        .shape
+                        .h
+                        .checked_mul(src0_rec.shape.w)
+                        .ok_or(HwxError::BoundsExceeded {
+                            context: "td.qconv1x1.m_full",
+                            value: u64::MAX,
+                            limit: usize::MAX as u64,
+                        })?;
+                (m_full, wt_rec.shape.n, src0_rec.shape.c)
+            } else {
+                let (wt_k, n_full) = if transpose_rhs {
+                    (wt_rec.shape.w, wt_rec.shape.h)
+                } else {
+                    (wt_rec.shape.h, wt_rec.shape.w)
+                };
+                if wt_k != src0_rec.shape.w
+                    || wt_rec.shape.n != 1
+                    || wt_rec.shape.c != 1
+                    || dst_rec.shape
+                        != TensorShape::nchw(
+                            src0_rec.shape.n,
+                            src0_rec.shape.c,
+                            src0_rec.shape.h,
+                            n_full,
+                        )
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "QuantizedMatMul tensor shapes inconsistent with Generic section"
+                            .to_string(),
+                    });
+                }
+                (src0_rec.shape.h, n_full, src0_rec.shape.w)
+            };
+            if td.aux_k_or_stride as usize != k_full {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "QuantizedMatMul aux_k_or_stride={} != tensor K={k_full}",
+                        td.aux_k_or_stride
+                    ),
+                });
+            }
+            let g = group_size.resolve(k_full);
+            let sz_planes = if asym { 2 } else { 1 };
+            let expected_sz = TensorShape::nchw(1, k_full / g, sz_planes, n_full);
+            if sz_rec.shape != expected_sz {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "QuantizedMatMul scale_zero shape {:?} != expected {:?}",
+                        sz_rec.shape.dims(),
+                        expected_sz.dims()
+                    ),
+                });
+            }
+            if strategy == TileStrategy::PerOp3d {
+                check_range(td.tile_m_start, td.tile_m_len, m_full, "td.qmm.m")?;
+                check_range(td.tile_n_start, td.tile_n_len, n_full, "td.qmm.n")?;
+                let k_end = check_range(td.tile_k_start, td.tile_k_len, k_full, "td.qmm.k")?;
+                let k_step = match group_size {
+                    QuantGroupSize::PerChannel => 2,
+                    _ => g,
+                };
+                if !(td.tile_k_start as usize).is_multiple_of(k_step)
+                    || !(td.tile_k_len as usize).is_multiple_of(k_step)
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "QuantizedMatMul K tile {}..+{} not aligned to group step {k_step}",
+                            td.tile_k_start, td.tile_k_len
+                        ),
+                    });
+                }
+                let td_accum = (td.subop_flags & (1 << 6)) != 0;
+                let td_last_k = (td.subop_flags & (1 << 7)) != 0;
+                if td_accum != tile.accumulate_partial {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "QuantizedMatMul accumulate_partial={td_accum} mismatches tile {}",
+                            tile.accumulate_partial
+                        ),
+                    });
+                }
+                if td_last_k != (k_end == k_full as u64) {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "QuantizedMatMul is_last_k mismatches tile_k_end == K".to_string(),
+                    });
+                }
+                if !td_accum && td.tile_k_start != 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "QuantizedMatMul non-partial K-tile must start at 0, got {}",
+                            td.tile_k_start
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     // Compute exact operand spans and verify alignment + bank window + budget containment.
@@ -4345,6 +5092,7 @@ fn validate_decoded_td_against_tile(
         if let Some(s1) = src1_span {
             let src1_src2_shared = td.src1_tensor_id == td.src2_tensor_id
                 && s1 == s2
+                && td.opcode != OpOpcode::QuantizedMatMul
                 && (strategy != TileStrategy::PerOp3d || td.opcode == OpOpcode::LayerNorm);
             if !src1_src2_shared && spans_overlap(s1, s2) {
                 return Err(HwxError::InvalidTaskDescriptor {
@@ -4607,6 +5355,84 @@ pub(crate) fn td_operand_sram_spans_with_map(
                     let dst = padded_aligned(slice, dst_rec.dtype, "td.perop.add.dst")?;
                     Ok((s0, s1, None, dst))
                 }
+                OpOpcode::FlashAttention => {
+                    let batch = dst_rec.shape.n;
+                    let h_q = dst_rec.shape.c;
+                    let d_head = dst_rec.shape.w;
+                    let h_kv = (((td.param1_bits >> 16) & 0xffff) as usize).max(1);
+                    let gqa_ratio = (h_q / h_kv).max(1);
+                    let cur_hkv = (tn / gqa_ratio).max(1);
+                    let s0 = padded_aligned(
+                        TensorShape::nchw(batch, tn, tm, d_head),
+                        src0_rec.dtype,
+                        "td.perop.fa.src0",
+                    )?;
+                    let s1 = match src1_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::nchw(batch, cur_hkv, tk, d_head),
+                            r.dtype,
+                            "td.perop.fa.src1",
+                        )?),
+                        None => None,
+                    };
+                    let s2 = match src2_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::nchw(batch, cur_hkv, tk, d_head),
+                            r.dtype,
+                            "td.perop.fa.src2",
+                        )?),
+                        None => None,
+                    };
+                    let dst = padded_aligned(
+                        TensorShape::nchw(batch, tn, tm, d_head),
+                        dst_rec.dtype,
+                        "td.perop.fa.dst",
+                    )?;
+                    Ok((s0, s1, s2, dst))
+                }
+                OpOpcode::QuantizedMatMul => {
+                    let is_conv1x1 = (td.subop_flags & 0x01) == 0;
+                    let asym = (td.subop_flags & (1 << 2)) != 0;
+                    let sz_planes = if asym { 2 } else { 1 };
+                    let group_size = QuantGroupSize::from_u8((td.subop_flags >> 3) & 0x03)
+                        .unwrap_or(QuantGroupSize::G64);
+                    let batch = if is_conv1x1 {
+                        dst_rec.shape.n
+                    } else {
+                        dst_rec.shape.n.saturating_mul(dst_rec.shape.c)
+                    };
+                    let k_groups = match group_size {
+                        QuantGroupSize::PerChannel => 1,
+                        _ => (tk / group_size.resolve(td.aux_k_or_stride as usize).max(1)).max(1),
+                    };
+                    let s0 = padded_aligned(
+                        TensorShape::nchw(batch, 1, tm, tk),
+                        src0_rec.dtype,
+                        "td.perop.qmm.src0",
+                    )?;
+                    let s1 = match src1_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::nchw(1, 1, tn, tk),
+                            r.dtype,
+                            "td.perop.qmm.src1",
+                        )?),
+                        None => None,
+                    };
+                    let s2 = match src2_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::nchw(1, k_groups, sz_planes, tn),
+                            r.dtype,
+                            "td.perop.qmm.src2",
+                        )?),
+                        None => None,
+                    };
+                    let dst = padded_aligned(
+                        TensorShape::nchw(batch, 1, tm, tn),
+                        dst_rec.dtype,
+                        "td.perop.qmm.dst",
+                    )?;
+                    Ok((s0, s1, s2, dst))
+                }
             }
         }
     }
@@ -4729,6 +5555,56 @@ pub fn disassemble_td(td: &H14TaskDescriptor) -> String {
             let dilation = td.param1_bits;
             format!(
                 "k={} stride={stride} pad={padding} dil={dilation} causal={causal} bias={bias} fp32_acc={fp32_acc}",
+                td.aux_k_or_stride
+            )
+        }
+        OpOpcode::FlashAttention => {
+            let mask = match AttentionMaskKind::from_u8(td.subop_flags & 0x03) {
+                Some(AttentionMaskKind::None) => "none",
+                Some(AttentionMaskKind::Causal) => "causal",
+                Some(AttentionMaskKind::SlidingWindow) => "sliding_window",
+                Some(AttentionMaskKind::ChunkCausal) => "chunk_causal",
+                None => "unknown",
+            };
+            let fp32_acc = (td.subop_flags & (1 << 2)) != 0;
+            let first_kv = (td.subop_flags & (1 << 3)) != 0;
+            let last_kv = (td.subop_flags & (1 << 4)) != 0;
+            let gqa = (td.subop_flags & (1 << 5)) != 0;
+            let alibi = (td.subop_flags & (1 << 6)) != 0;
+            let scale = f32::from_bits(td.param0_bits);
+            let h_kv = (td.param1_bits >> 16) & 0xffff;
+            let win = td.param1_bits & 0xffff;
+            format!(
+                "mask={mask} s_kv={} h_kv={h_kv} win={win} scale={scale:.6} fp32_acc={fp32_acc} first_kv={first_kv} last_kv={last_kv} gqa={gqa} alibi={alibi}",
+                td.aux_k_or_stride
+            )
+        }
+        OpOpcode::QuantizedMatMul => {
+            let form = match MatMulForm::from_u8(td.subop_flags & 0x01) {
+                Some(MatMulForm::Conv1x1) => "conv1x1",
+                Some(MatMulForm::MatMul) => "matmul",
+                None => "unknown",
+            };
+            let tr = (td.subop_flags & (1 << 1)) != 0;
+            let q4 = if (td.subop_flags & (1 << 2)) != 0 {
+                "uint4_asym"
+            } else {
+                "int4_sym"
+            };
+            let grp = match QuantGroupSize::from_u8((td.subop_flags >> 3) & 0x03) {
+                Some(QuantGroupSize::G32) => "g32",
+                Some(QuantGroupSize::G64) => "g64",
+                Some(QuantGroupSize::G128) => "g128",
+                Some(QuantGroupSize::PerChannel) => "per_channel",
+                None => "unknown",
+            };
+            let fp32_acc = (td.subop_flags & (1 << 5)) != 0;
+            let partial = (td.subop_flags & (1 << 6)) != 0;
+            let last_k = (td.subop_flags & (1 << 7)) != 0;
+            let act_scale = f32::from_bits(td.param0_bits);
+            let w_scale = f32::from_bits(td.param1_bits);
+            format!(
+                "form={form} k={} q4={q4} group={grp} tr_rhs={tr} fp32_acc={fp32_acc} partial={partial} last_k={last_k} act_scale={act_scale:.6} w_scale={w_scale:.6}",
                 td.aux_k_or_stride
             )
         }
@@ -5555,8 +6431,9 @@ fn encode_weights_section(sec: &HwxWeightsSection) -> Result<Vec<u8>, HwxError> 
     let mut entries: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::with_capacity(sec.weights.len());
 
     for w in &sec.weights {
-        let expected_len = (w.elem_count as usize)
-            .checked_mul(w.dtype.bytes_per_elem())
+        let expected_len = w
+            .dtype
+            .storage_bytes_for_elems(w.elem_count as usize)
             .ok_or(HwxError::BoundsExceeded {
                 context: "weight.byte_len",
                 value: u64::MAX,
@@ -5693,8 +6570,8 @@ fn decode_weights_section(bytes: &[u8]) -> Result<HwxWeightsSection, HwxError> {
                 align: HWX_CMD_ALIGN as u64,
             });
         }
-        let expected_byte_len = (elem_count as usize)
-            .checked_mul(dtype.bytes_per_elem())
+        let expected_byte_len = dtype
+            .storage_bytes_for_elems(elem_count as usize)
             .ok_or(HwxError::BoundsExceeded {
                 context: "weight.byte_len",
                 value: u64::MAX,
@@ -6148,6 +7025,8 @@ fn pack_weight_f32_to_dtype(values: &[f32], dtype: DType) -> Vec<u8> {
             .iter()
             .map(|&v| v.round().clamp(-128.0, 127.0) as i8 as u8)
             .collect(),
+        DType::Int4Sym => pack_f32_slice_to_int4_le(values, false),
+        DType::UInt4Asym => pack_f32_slice_to_int4_le(values, true),
     }
 }
 
@@ -6169,6 +7048,16 @@ fn unpack_weight_blob_to_f32(blob: &HwxWeightBlob) -> Result<Vec<f32>, HwxError>
             Ok(out)
         }
         DType::Int8 => Ok(blob.data.iter().map(|&b| f32::from(b as i8)).collect()),
+        DType::Int4Sym => Ok(unpack_int4_le_to_f32(
+            &blob.data,
+            blob.elem_count as usize,
+            false,
+        )?),
+        DType::UInt4Asym => Ok(unpack_int4_le_to_f32(
+            &blob.data,
+            blob.elem_count as usize,
+            true,
+        )?),
     }
 }
 
@@ -7348,6 +8237,133 @@ mod tests {
         assert!(
             overflow_td.validate().is_err(),
             "overflowing src0_full must never fall back to 64 B and bypass 32 MiB limit"
+        );
+    }
+
+    #[test]
+    fn flash_attention_and_quantized_matmul_hwx_roundtrip_disasm_and_tamper_rejection() {
+        use crate::h14_ir::quantize_weight_int4_grouped;
+
+        // 1. Multi-tile PingPong FlashAttention-2 (4:1 GQA + Causal + ALiBi) bit-exact roundtrip.
+        let mut fb = H14GraphBuilder::new("flash_attn_gqa_pingpong");
+        let q = fb
+            .input("q", TensorShape::nchw(1, 4, 24, 16), DType::Fp16)
+            .unwrap();
+        let k = fb
+            .input("k", TensorShape::nchw(1, 2, 32, 16), DType::Fp16)
+            .unwrap();
+        let v = fb
+            .input("v", TensorShape::nchw(1, 2, 32, 16), DType::Fp16)
+            .unwrap();
+        let o = fb
+            .flash_attention(
+                "fa_gqa",
+                q,
+                k,
+                v,
+                0.25,
+                AttentionMaskKind::Causal,
+                0,
+                true,
+                DType::Fp16,
+            )
+            .unwrap();
+        fb.mark_output(o).unwrap();
+        let fa_graph = fb.build().unwrap();
+
+        let mut fa_cfg = SchedulerConfig::with_sram_budget(32 * 1024);
+        fa_cfg.double_buffer_pingpong = true;
+        let fa_sched = schedule_graph(&fa_graph, &fa_cfg).expect("schedule tiled GQA FlashAttn");
+        assert_eq!(fa_sched.strategy, TileStrategy::PerOp3d);
+        assert!(fa_sched.tiles.len() >= 2);
+
+        let fa_hwx = compile_and_emit(&fa_graph, &fa_sched, &EmitConfig::m2_h14_default())
+            .expect("emit FlashAttn HWX");
+        let fa_dec = decode_hwx(fa_hwx.as_bytes()).expect("decode FlashAttn HWX");
+        assert_eq!(encode_decoded_hwx(&fa_dec).unwrap(), fa_hwx.as_bytes());
+        let fa_disasm = disassemble_hwx(fa_hwx.as_bytes()).unwrap();
+        assert!(fa_disasm.contains("FLASH_ATTN"));
+        assert!(fa_disasm.contains("mask=causal"));
+        assert!(fa_disasm.contains("gqa=true"));
+        assert!(fa_disasm.contains("alibi=true"));
+
+        let fa_recon = fa_dec.reconstruct_graph().expect("reconstruct FlashAttn graph");
+        assert_eq!(fa_recon.nodes.len(), 1);
+        assert_eq!(fa_recon.nodes[0].op.opcode(), OpOpcode::FlashAttention);
+
+        // Tamper: shrink scratch_sram_bytes on first FlashAttention TD -> decode MUST reject.
+        let mut bad_fa = fa_dec.clone();
+        bad_fa.task_descriptors[0].scratch_sram_bytes -= 64;
+        assert!(encode_decoded_hwx(&bad_fa).is_err() || decode_hwx(&encode_decoded_hwx(&bad_fa).unwrap()).is_err());
+
+        // 2. K-split W4A16 QuantizedMatMul (Int4Sym G=64) Section 5 nibble packing + roundtrip.
+        let (m, n, k_dim) = (8usize, 64usize, 256usize);
+        let raw_w = deterministic_weights_f32(0x5151, n * k_dim, 0.3);
+        let (q4_w, sz_w) = quantize_weight_int4_grouped(&raw_w, n, k_dim, 64, false).unwrap();
+
+        let mut qb = H14GraphBuilder::new("quant_matmul_w4a16_ksplit");
+        let x = qb.input("x", TensorShape::matrix2d(m, k_dim), DType::Fp16).unwrap();
+        let w = qb
+            .weight("w_q4", TensorShape::matrix2d(n, k_dim), DType::Int4Sym, Some(q4_w))
+            .unwrap();
+        let sz = qb
+            .weight("sz", TensorShape::nchw(1, k_dim / 64, 1, n), DType::Fp16, Some(sz_w))
+            .unwrap();
+        let y = qb
+            .quantized_matmul(
+                "qmm",
+                x,
+                w,
+                sz,
+                None,
+                QuantGroupSize::G64,
+                true,
+                1.0,
+                0.5,
+                DType::Fp16,
+            )
+            .unwrap();
+        qb.mark_output(y).unwrap();
+        let q_graph = qb.build().unwrap();
+
+        let mut q_cfg = SchedulerConfig::with_sram_budget(16 * 1024);
+        q_cfg.double_buffer_pingpong = true;
+        let q_sched = schedule_graph(&q_graph, &q_cfg).expect("schedule W4A16 K-split");
+        assert_eq!(q_sched.strategy, TileStrategy::PerOp3d);
+        assert!(q_sched.tiles.len() >= 2);
+
+        let q_hwx = compile_and_emit(&q_graph, &q_sched, &EmitConfig::m2_h14_default())
+            .expect("emit W4A16 HWX");
+        let q_dec = decode_hwx(q_hwx.as_bytes()).expect("decode W4A16 HWX");
+        assert_eq!(encode_decoded_hwx(&q_dec).unwrap(), q_hwx.as_bytes());
+        // Verify Section 5 packed weight_q4 as exact 4-bit nibbles (n*k/2 = 4096 B, NOT 8192 B).
+        let ws = q_dec.weights.as_ref().expect("Section 5 weights present");
+        let q4_blob = ws.weights.iter().find(|b| b.tensor_id == w).unwrap();
+        assert_eq!(q4_blob.dtype, DType::Int4Sym);
+        assert_eq!(q4_blob.data.len(), n * k_dim / 2);
+
+        let q_disasm = disassemble_hwx(q_hwx.as_bytes()).unwrap();
+        assert!(q_disasm.contains("QUANT_MATMUL"));
+        assert!(q_disasm.contains("q4=int4_sym"));
+        assert!(q_disasm.contains("group=g64"));
+
+        // Verify reconstructed execution matches original graph bit-exact.
+        let mut q_inputs = BTreeMap::new();
+        q_inputs.insert(x, deterministic_weights_f32(0x7007, m * k_dim, 0.8));
+        let orig_out = eval_graph(&q_graph, &q_inputs, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        let hwx_out = execute_decoded_hwx(&q_dec, &q_inputs, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        let diff = compare_tensors_f32(&hwx_out[&y], &orig_out[&y]).unwrap();
+        assert_eq!(diff.max_abs_err, 0.0);
+        assert_eq!(diff.max_f16_ulp, 0);
+
+        // Tamper: alias scale_zero (src2) onto weight_q4 (src1) -> decode_hwx MUST reject!
+        let mut aliased_q = q_dec.clone();
+        aliased_q.task_descriptors[0].src2_sram_offset =
+            aliased_q.task_descriptors[0].src1_sram_offset;
+        let bad_bytes = encode_decoded_hwx(&aliased_q).expect("raw encode succeeds");
+        assert!(
+            decode_hwx(&bad_bytes).is_err(),
+            "decode_hwx must reject QuantizedMatMul src2 (scale_zero) aliasing src1 (weight_q4)"
         );
     }
 }

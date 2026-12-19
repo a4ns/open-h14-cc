@@ -47,7 +47,8 @@ use crate::h14_ir::{
     IrError, MatMulForm, NumericalParityMetrics, OpOpcode, STENCIL_ANE_KILL_GATE_OPCODES,
     TensorAxis, TensorId, TensorShape, build_stencil_ane_five_op_block, compare_tensors_f32,
     deterministic_weights_f32, eval_graph, f16_ulp_distance, f32_to_f16_bits, f32_ulp_distance,
-    pack_f32_slice_to_f16_le, unpack_f16_le_to_f32,
+    flash_attention_alibi_slope, flash_attention_is_masked, pack_f32_slice_to_f16_le,
+    pack_f32_slice_to_int4_le, unpack_f16_le_to_f32, unpack_int4_le_to_f32,
 };
 use crate::hwx_emit::{
     EmitConfig, HwxBinary, HwxError, HwxSectionKind, compile_and_emit, decode_hwx, disassemble_hwx,
@@ -1309,6 +1310,172 @@ pub fn eval_graph_f64_oracle(
                 }
                 out
             }
+            H14Op::FlashAttention(op) => {
+                let q_d = graph.require_tensor(op.q)?;
+                let k_d = graph.require_tensor(op.k)?;
+                let out_d = graph.require_tensor(op.output)?;
+                let q = env.get(&op.q).ok_or(IrError::MissingInputData(op.q))?;
+                let k = env.get(&op.k).ok_or(IrError::MissingInputData(op.k))?;
+                let v = env.get(&op.v).ok_or(IrError::MissingInputData(op.v))?;
+                let (b_cnt, h_q, s_q, d_head) =
+                    (q_d.shape.n, q_d.shape.c, q_d.shape.h, q_d.shape.w);
+                let (h_kv, s_kv) = (k_d.shape.c, k_d.shape.h);
+                let gqa_ratio = h_q / h_kv;
+                let scale = f64::from(op.scale);
+                let out_numel = out_d
+                    .shape
+                    .numel()
+                    .ok_or(IrError::SizeOverflow("oracle flash_attn out"))?;
+                let mut out = vec![0.0f64; out_numel];
+                let mut scores = vec![f64::NEG_INFINITY; s_kv];
+                let mut probs = vec![0.0f64; s_kv];
+
+                for b in 0..b_cnt {
+                    for hq in 0..h_q {
+                        let hkv = hq / gqa_ratio;
+                        let slope = if op.alibi_slopes {
+                            flash_attention_alibi_slope(hq, h_q)
+                        } else {
+                            0.0
+                        };
+                        let q_head = (b * h_q + hq) * s_q * d_head;
+                        let kv_head = (b * h_kv + hkv) * s_kv * d_head;
+                        for qi in 0..s_q {
+                            let q_abs = qi + s_kv.saturating_sub(s_q);
+                            let mut m_max = f64::NEG_INFINITY;
+                            for (kvi, slot) in scores.iter_mut().enumerate() {
+                                if flash_attention_is_masked(
+                                    op.mask,
+                                    qi,
+                                    kvi,
+                                    s_q,
+                                    s_kv,
+                                    op.window_or_chunk_size,
+                                ) {
+                                    *slot = f64::NEG_INFINITY;
+                                    continue;
+                                }
+                                let mut dot = 0.0f64;
+                                for r in 0..d_head {
+                                    dot += q[q_head + qi * d_head + r]
+                                        * k[kv_head + kvi * d_head + r];
+                                }
+                                let mut logit = dot * scale;
+                                if op.alibi_slopes {
+                                    logit -= slope * (q_abs.abs_diff(kvi) as f64);
+                                }
+                                *slot = logit;
+                                if logit > m_max {
+                                    m_max = logit;
+                                }
+                            }
+                            if !m_max.is_finite() {
+                                continue;
+                            }
+                            let mut l_sum = 0.0f64;
+                            for (kvi, &sc) in scores.iter().enumerate() {
+                                if sc.is_finite() {
+                                    let p = (sc - m_max).exp();
+                                    probs[kvi] = p;
+                                    l_sum += p;
+                                } else {
+                                    probs[kvi] = 0.0;
+                                }
+                            }
+                            let inv_l = if l_sum > 0.0 { 1.0 / l_sum } else { 0.0 };
+                            for r in 0..d_head {
+                                let mut acc = 0.0f64;
+                                for (kvi, &p) in probs.iter().enumerate() {
+                                    if p != 0.0 {
+                                        acc += p * v[kv_head + kvi * d_head + r];
+                                    }
+                                }
+                                out[q_head + qi * d_head + r] = acc * inv_l;
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            H14Op::QuantizedMatMul(op) => {
+                let inp_d = graph.require_tensor(op.input)?;
+                let wt_d = graph.require_tensor(op.weight_q4)?;
+                let out_d = graph.require_tensor(op.output)?;
+                let x = env.get(&op.input).ok_or(IrError::MissingInputData(op.input))?;
+                let w = env
+                    .get(&op.weight_q4)
+                    .ok_or(IrError::MissingInputData(op.weight_q4))?;
+                let sz = env
+                    .get(&op.scale_zero)
+                    .ok_or(IrError::MissingInputData(op.scale_zero))?;
+                let dims = op.extract_dims(graph)?;
+                let group_elems = op.group_size.resolve(dims.k);
+                let asym = wt_d.dtype == DType::UInt4Asym;
+                let sz_planes = if asym { 2 } else { 1 };
+                let global_scale = f64::from(op.act_scale) * f64::from(op.weight_global_scale);
+                let out_numel = out_d
+                    .shape
+                    .numel()
+                    .ok_or(IrError::SizeOverflow("oracle qmatmul out"))?;
+                let mut out = vec![0.0f64; out_numel];
+
+                let dequant_w = |q_raw: f64, n_idx: usize, k_idx: usize| -> f64 {
+                    let g = k_idx / group_elems;
+                    let q = if asym {
+                        q_raw.round().clamp(0.0, 15.0)
+                    } else {
+                        q_raw.round().clamp(-8.0, 7.0)
+                    };
+                    let s = sz[g * sz_planes * dims.n + n_idx];
+                    let neg_zp_s = if asym {
+                        sz[(g * 2 + 1) * dims.n + n_idx]
+                    } else {
+                        0.0
+                    };
+                    q * s + neg_zp_s
+                };
+
+                match op.form {
+                    MatMulForm::Conv1x1 => {
+                        let spatial = inp_d.shape.h * inp_d.shape.w;
+                        for b in 0..dims.batch {
+                            for co in 0..dims.n {
+                                for s in 0..spatial {
+                                    let mut acc = 0.0f64;
+                                    for ci in 0..dims.k {
+                                        let xv = x[(b * dims.k + ci) * spatial + s];
+                                        let wv = dequant_w(w[co * dims.k + ci], co, ci);
+                                        acc += xv * wv;
+                                    }
+                                    out[(b * dims.n + co) * spatial + s] = acc * global_scale;
+                                }
+                            }
+                        }
+                    }
+                    MatMulForm::MatMul => {
+                        for bh in 0..dims.batch {
+                            let a_base = bh * dims.m * dims.k;
+                            let o_base = bh * dims.m * dims.n;
+                            for i in 0..dims.m {
+                                for j in 0..dims.n {
+                                    let mut acc = 0.0f64;
+                                    for p in 0..dims.k {
+                                        let xv = x[a_base + i * dims.k + p];
+                                        let q = if op.transpose_rhs {
+                                            w[j * dims.k + p]
+                                        } else {
+                                            w[p * dims.n + j]
+                                        };
+                                        acc += xv * dequant_w(q, j, p);
+                                    }
+                                    out[o_base + i * dims.n + j] = acc * global_scale;
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
         };
         env.insert(node.op.output(), produced);
     }
@@ -1348,6 +1515,8 @@ pub fn pack_tensor_wire_bytes(values: &[f32], dtype: DType) -> Vec<u8> {
             .iter()
             .map(|&v| (v.round().clamp(-128.0, 127.0) as i8) as u8)
             .collect(),
+        DType::Int4Sym => pack_f32_slice_to_int4_le(values, false),
+        DType::UInt4Asym => pack_f32_slice_to_int4_le(values, true),
     }
 }
 
@@ -1357,8 +1526,8 @@ pub fn unpack_tensor_wire_bytes(
     dtype: DType,
     elem_count: usize,
 ) -> Result<Vec<f32>, StencilGateError> {
-    let needed = elem_count
-        .checked_mul(dtype.bytes_per_elem())
+    let needed = dtype
+        .storage_bytes_for_elems(elem_count)
         .ok_or_else(|| StencilGateError::ShapeMismatch("wire byte count overflow".to_string()))?;
     if bytes.len() < needed {
         return Err(StencilGateError::ShapeMismatch(format!(
@@ -1377,6 +1546,8 @@ pub fn unpack_tensor_wire_bytes(
             Ok(out)
         }
         DType::Int8 => Ok(slice.iter().map(|&b| f32::from(b as i8)).collect()),
+        DType::Int4Sym => Ok(unpack_int4_le_to_f32(slice, elem_count, false)?),
+        DType::UInt4Asym => Ok(unpack_int4_le_to_f32(slice, elem_count, true)?),
     }
 }
 
@@ -1959,7 +2130,10 @@ impl StencilGateRunner {
             let mut hwx_outputs: BTreeMap<TensorId, Vec<f32>> = BTreeMap::new();
             let audit = if let Some(guard) = receipt.readback_guard.take() {
                 for &(tid, bo, dtype, numel) in &io_bundle.output_entries {
-                    let mut raw = vec![0u8; numel * dtype.bytes_per_elem()];
+                    let needed = dtype.storage_bytes_for_elems(numel).ok_or_else(|| {
+                        StencilGateError::ShapeMismatch("output byte count overflow".to_string())
+                    })?;
+                    let mut raw = vec![0u8; needed];
                     guard.read_bo(bo, 0, &mut raw)?;
                     let unpacked = unpack_tensor_wire_bytes(&raw, dtype, numel)?;
                     hwx_outputs.insert(tid, unpacked);
@@ -1967,7 +2141,10 @@ impl StencilGateRunner {
                 guard.finish()?
             } else {
                 for &(tid, bo, dtype, numel) in &io_bundle.output_entries {
-                    let mut raw = vec![0u8; numel * dtype.bytes_per_elem()];
+                    let needed = dtype.storage_bytes_for_elems(numel).ok_or_else(|| {
+                        StencilGateError::ShapeMismatch("output byte count overflow".to_string())
+                    })?;
+                    let mut raw = vec![0u8; needed];
                     self.runtime.read_bo(bo, 0, &mut raw)?;
                     let unpacked = unpack_tensor_wire_bytes(&raw, dtype, numel)?;
                     hwx_outputs.insert(tid, unpacked);
@@ -2164,7 +2341,10 @@ impl StencilGateRunner {
                 StencilGateError::Io("expected ExplicitReadback guard on pipelined batch".into())
             })?;
             for &(tid, bo, dtype, numel) in &bundle.output_entries {
-                let mut raw = vec![0u8; numel * dtype.bytes_per_elem()];
+                let needed = dtype.storage_bytes_for_elems(numel).ok_or_else(|| {
+                    StencilGateError::ShapeMismatch("pipelined output byte count overflow".into())
+                })?;
+                let mut raw = vec![0u8; needed];
                 guard.read_bo(bo, 0, &mut raw)?;
                 hwx_outputs.insert(tid, unpack_tensor_wire_bytes(&raw, dtype, numel)?);
             }
@@ -3438,5 +3618,129 @@ mod tests {
         assert_eq!(summary.agx_gpu_vram_bytes, 0);
         assert!(summary.bit_exact_roundtrip);
         assert!(summary.uapi_plan_valid);
+    }
+
+    #[test]
+    fn flash_attention_and_w4a16_quantized_matmul_pass_pingpong_differential_kill_gate() {
+        use crate::h14_ir::{AttentionMaskKind, QuantGroupSize, quantize_weight_int4_grouped};
+
+        // 1. Wire codec roundtrip for sub-byte Int4Sym & UInt4Asym (including odd tail).
+        let s4 = vec![-8.0f32, -3.0, 0.0, 4.0, 7.0];
+        let p_s4 = pack_tensor_wire_bytes(&s4, DType::Int4Sym);
+        assert_eq!(p_s4.len(), 3);
+        assert_eq!(unpack_tensor_wire_bytes(&p_s4, DType::Int4Sym, 5).unwrap(), s4);
+        let u4 = vec![0.0f32, 5.0, 10.0, 15.0, 1.0];
+        let p_u4 = pack_tensor_wire_bytes(&u4, DType::UInt4Asym);
+        assert_eq!(p_u4.len(), 3);
+        assert_eq!(
+            unpack_tensor_wire_bytes(&p_u4, DType::UInt4Asym, 5).unwrap(),
+            u4
+        );
+
+        let runner = StencilGateRunner::new().expect("spawn loopback runner");
+
+        // 2. End-to-end PingPong loopback execution of FlashAttention (GQA + Causal + ALiBi).
+        {
+            let (b_cnt, h_q, h_kv, s_q, s_kv, d) = (1, 4, 2, 16, 20, 32);
+            let mut b = H14GraphBuilder::new("gate_flash_attn_gqa_causal_alibi");
+            let q = b
+                .input("q", TensorShape::nchw(b_cnt, h_q, s_q, d), DType::Fp16)
+                .unwrap();
+            let k = b
+                .input("k", TensorShape::nchw(b_cnt, h_kv, s_kv, d), DType::Fp16)
+                .unwrap();
+            let v = b
+                .input("v", TensorShape::nchw(b_cnt, h_kv, s_kv, d), DType::Fp16)
+                .unwrap();
+            let o = b
+                .flash_attention(
+                    "fa",
+                    q,
+                    k,
+                    v,
+                    1.0 / (d as f32).sqrt(),
+                    AttentionMaskKind::Causal,
+                    0,
+                    true,
+                    DType::Fp16,
+                )
+                .unwrap();
+            b.mark_output(o).unwrap();
+            let g = b.build().unwrap();
+            let mut ins = BTreeMap::new();
+            ins.insert(q, deterministic_weights_f32(0xCA01, b_cnt * h_q * s_q * d, 0.8));
+            ins.insert(k, deterministic_weights_f32(0xCA02, b_cnt * h_kv * s_kv * d, 0.8));
+            ins.insert(v, deterministic_weights_f32(0xCA03, b_cnt * h_kv * s_kv * d, 0.8));
+
+            let case = StencilGateCase::new(
+                "flash_attn_gqa_causal_alibi",
+                g,
+                ins,
+                ParityBounds::fused_five_op_block(),
+            );
+            let rep = runner.verify_case(&case).expect("verify flash_attn gate");
+            assert!(rep.passed, "FlashAttention gate failed: {:?}", rep.failures);
+            assert_eq!(rep.telemetry.agx_gpu_vram_bytes, 0);
+            assert!(rep.telemetry.hwx_bit_exact_roundtrip);
+            assert_eq!(rep.outputs[0].hwx_vs_fp16_ref.max_f16_ulp, 0);
+        }
+
+        // 3. End-to-end PingPong loopback execution of W4A16 QuantizedMatMul (Int4Sym G=32 + bias).
+        {
+            let (m, k_dim, n) = (16, 64, 32);
+            let group_elems = QuantGroupSize::G32.resolve(k_dim);
+            let k_groups = k_dim / group_elems;
+            let raw_w = deterministic_weights_f32(0xDA01, n * k_dim, 0.5);
+            let (q4, sz) =
+                quantize_weight_int4_grouped(&raw_w, n, k_dim, group_elems, false).unwrap();
+            let mut b = H14GraphBuilder::new("gate_quantized_matmul_w4a16");
+            let x = b
+                .input("x", TensorShape::matrix2d(m, k_dim), DType::Fp16)
+                .unwrap();
+            let w_q4 = b
+                .weight("w_q4", TensorShape::matrix2d(n, k_dim), DType::Int4Sym, Some(q4))
+                .unwrap();
+            let sz_t = b
+                .weight("sz", TensorShape::nchw(1, k_groups, 1, n), DType::Fp16, Some(sz))
+                .unwrap();
+            let bias = b
+                .weight(
+                    "bias",
+                    TensorShape::nchw(1, 1, 1, n),
+                    DType::Fp16,
+                    Some(deterministic_weights_f32(0xDA02, n, 0.1)),
+                )
+                .unwrap();
+            let y = b
+                .quantized_matmul(
+                    "qmm",
+                    x,
+                    w_q4,
+                    sz_t,
+                    Some(bias),
+                    QuantGroupSize::G32,
+                    true,
+                    1.0,
+                    1.0,
+                    DType::Fp16,
+                )
+                .unwrap();
+            b.mark_output(y).unwrap();
+            let g = b.build().unwrap();
+            let mut ins = BTreeMap::new();
+            ins.insert(x, deterministic_weights_f32(0xDA03, m * k_dim, 0.7));
+
+            let case = StencilGateCase::new(
+                "quantized_matmul_w4a16_g32",
+                g,
+                ins,
+                ParityBounds::fused_five_op_block(),
+            );
+            let rep = runner.verify_case(&case).expect("verify qmm gate");
+            assert!(rep.passed, "QuantizedMatMul gate failed: {:?}", rep.failures);
+            assert_eq!(rep.telemetry.agx_gpu_vram_bytes, 0);
+            assert!(rep.telemetry.hwx_bit_exact_roundtrip);
+            assert_eq!(rep.outputs[0].hwx_vs_fp16_ref.max_f16_ulp, 0);
+        }
     }
 }
