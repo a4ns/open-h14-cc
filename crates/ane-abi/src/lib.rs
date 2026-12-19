@@ -717,13 +717,18 @@ impl DrmAneProgLoad {
     /// Construct a `DrmAneProgLoad` directly from Rust slices.
     #[must_use]
     pub fn from_slices(sections: &[DrmAneSection], generics: &[DrmAneGenericBind]) -> Self {
+        let sections_ptr = if sections.is_empty() {
+            0
+        } else {
+            sections.as_ptr().addr() as u64
+        };
         let generic_ptr = if generics.is_empty() {
             0
         } else {
             generics.as_ptr().addr() as u64
         };
         Self::new(
-            sections.as_ptr().addr() as u64,
+            sections_ptr,
             sections.len() as u32,
             generic_ptr,
             generics.len() as u32,
@@ -1415,6 +1420,13 @@ mod tests {
 
         let prog = DrmAneProgLoad::from_slices(&sections, &[]);
         assert_eq!(prog.validate_request(), Ok(()));
+
+        // Empty sections slice must produce a null sections_ptr (never a dangling non-null pointer).
+        let empty_prog = DrmAneProgLoad::from_slices(&[], &[]);
+        assert_eq!(empty_prog.sections_ptr, 0);
+        assert_eq!(empty_prog.generic_ptr, 0);
+        assert_eq!(empty_prog.section_count, 0);
+        assert!(empty_prog.validate_request().is_err());
 
         let io = [DrmAneExecIo::new(0, 11, 1, 65_536)];
         assert_eq!(io[0].validate(), Ok(()));

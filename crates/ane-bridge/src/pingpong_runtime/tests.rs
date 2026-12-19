@@ -992,3 +992,154 @@ fn chained_merged_sync_fence_pipeline_orders_stage_a_before_stage_b_and_pins_eco
     // Invalid DMA_BUF_SYNC flags rejected locally before issuing ioctl.
     assert!(dma_buf_sync_fd(-1, 1 << 9).is_err());
 }
+
+#[test]
+fn readback_guard_finish_sync_error_releases_slot_and_avoids_deadlock() {
+    let backend = Arc::new(LoopbackBackend::new(LoopbackConfig {
+        mode: LoopbackMode::CopyFirstToLast,
+        ..LoopbackConfig::default()
+    }));
+    let rt = PingPongRuntime::spawn_shared(Arc::clone(&backend), RuntimeConfig::default())
+        .expect("spawn");
+    let (_sec, prog) = setup_loopback_program(&rt, vec![1, 2, 3, 4], 1024 * 1024);
+    let in_bo = rt.allocate_bo(BufferSpec::ane_bo(128)).expect("in");
+    let out_bo = rt.allocate_bo(BufferSpec::ane_bo(128)).expect("out");
+
+    let mut lease = rt.try_acquire_slot(SlotId::Slot0).expect("acquire");
+    lease.stage_write_bo(in_bo, 0, b"hello-h14").expect("stage");
+    let fut = lease
+        .submit(
+            RuntimeSubmission::new(prog, vec![in_bo.exec_io(0, 1), out_bo.exec_io(1, 2)])
+                .with_output_bos(vec![out_bo])
+                .with_readback_mode(ReadbackMode::ExplicitReadback),
+        )
+        .expect("submit");
+    let receipt = fut.wait().expect("wait");
+    let guard = receipt.readback_guard.expect("readback guard");
+
+    // Inject a DMA_BUF_IOCTL_SYNC error during `ReadbackGuard::finish()`.
+    backend.enqueue_sync_faults([Some(EIO)]);
+    let finish_err = guard
+        .finish()
+        .expect_err("injected sync error must surface from finish()");
+    assert!(matches!(
+        finish_err,
+        RuntimeError::Backend(BackendError::KernelErrno(EIO))
+    ));
+
+    // Slot0 MUST have returned to Idle and MUST NOT deadlock subsequent submissions!
+    assert!(!rt.slot_busy(SlotId::Slot0));
+    assert_eq!(rt.slot_phase(SlotId::Slot0), HandoffPhase::Idle);
+
+    // Hold Slot1 so `acquire_slot_blocking` MUST re-acquire Slot0 specifically.
+    let hold_slot1 = rt.try_acquire_slot(SlotId::Slot1).expect("hold slot1");
+    let mut lease2 = rt
+        .acquire_slot_blocking(Some(Duration::from_secs(2)))
+        .expect("re-acquire slot0 without deadlock");
+    assert_eq!(lease2.slot(), SlotId::Slot0);
+    drop(hold_slot1);
+    lease2
+        .stage_write_bo(in_bo, 0, b"recovered")
+        .expect("stage2");
+    let rec2 = lease2
+        .submit(
+            RuntimeSubmission::new(prog, vec![in_bo.exec_io(0, 1), out_bo.exec_io(1, 2)])
+                .with_output_bos(vec![out_bo]),
+        )
+        .expect("submit2")
+        .wait()
+        .expect("wait2");
+    assert_eq!(rec2.completion_fence.status(), FenceStatus::Signaled);
+    let mut got = [0u8; 9];
+    rt.read_bo(out_bo, 0, &mut got).expect("read2");
+    assert_eq!(&got, b"recovered");
+}
+
+#[test]
+fn run_slot_pipeline_sync_error_faults_completion_fence_instead_of_premature_signal() {
+    let backend = Arc::new(LoopbackBackend::new(LoopbackConfig {
+        mode: LoopbackMode::CopyFirstToLast,
+        ..LoopbackConfig::default()
+    }));
+    let rt = PingPongRuntime::spawn_shared(Arc::clone(&backend), RuntimeConfig::default())
+        .expect("spawn");
+    let (_sec, prog) = setup_loopback_program(&rt, vec![1, 2, 3, 4], 1024 * 1024);
+    let in_bo = rt.allocate_bo(BufferSpec::ane_bo(128)).expect("in");
+    let out_bo = rt.allocate_bo(BufferSpec::ane_bo(128)).expect("out");
+
+    let fence = SoftwareSyncFence::new("sync-fail-fence");
+    let timeline = Arc::new(SoftwareTimeline::new(0));
+
+    let mut lease = rt.try_acquire_slot(SlotId::Slot0).expect("acquire");
+    lease.stage_write_bo(in_bo, 0, b"payload").expect("stage");
+
+    // Inject a DMA_BUF_SYNC_START | READ error right after exec completes!
+    backend.enqueue_sync_faults([Some(EIO)]);
+
+    let fut = lease
+        .submit(
+            RuntimeSubmission::new(prog, vec![in_bo.exec_io(0, 1), out_bo.exec_io(1, 2)])
+                .with_output_bos(vec![out_bo])
+                .with_signal_fence(Arc::clone(&fence))
+                .with_signal_timeline(Arc::clone(&timeline) as Arc<dyn TimelineSync>, 42),
+        )
+        .expect("submit");
+
+    let err = fut
+        .wait()
+        .expect_err("DMA_BUF_SYNC error must fail pipeline");
+    assert!(matches!(
+        err,
+        RuntimeError::Backend(BackendError::KernelErrno(EIO))
+    ));
+    // Fence MUST be Error(-EIO) (not prematurely Signaled!) and timeline MUST NOT have advanced.
+    assert_eq!(fence.status(), FenceStatus::Error(-EIO));
+    assert_eq!(timeline.current(), 0);
+    // Slot0 MUST be cleanly released back to Idle.
+    assert!(!rt.slot_busy(SlotId::Slot0));
+    assert_eq!(rt.slot_phase(SlotId::Slot0), HandoffPhase::Idle);
+}
+
+#[test]
+fn live_drm_backend_rejects_synthetic_h14x_and_tracks_program_unload() {
+    let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+    let backend = LiveDrmBackend::from_owned_fd(dev_null.into(), MemoryPolicy::default());
+    let dummy_bo = BufferHandle {
+        bo_handle: 1,
+        kind: BufferKind::AneBo,
+        logical_size: 4096,
+        aligned_size: 16_384,
+        mmap_offset: 0,
+    };
+
+    // Synthetic clean-room "H14X" IR container MUST be rejected before issuing any DRM ioctl.
+    let h14x_img = ProgramImage::single_section("clean-room-h14x", dummy_bo, b"H14X\x02\x00".to_vec(), 4096);
+    assert_eq!(h14x_img.format, ProgramFormat::OpenH14IrContainer);
+    assert!(matches!(
+        backend.load_program(&h14x_img),
+        Err(BackendError::Unsupported(_))
+    ));
+
+    // Mach-O MH_MAGIC_64 payload is auto-classified as AppleMachOHwx.
+    let macho_img = ProgramImage::single_section(
+        "apple-macho-hwx",
+        dummy_bo,
+        vec![0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0],
+        4096,
+    );
+    assert_eq!(macho_img.format, ProgramFormat::AppleMachOHwx);
+
+    // Unloading an unknown program returns UnknownProgram cleanly.
+    assert_eq!(backend.loaded_program_count(), 0);
+    assert!(matches!(
+        backend.unload_program(ProgramHandle {
+            prog_id: 7,
+            proc_id: 8,
+            generation: 1
+        }),
+        Err(BackendError::UnknownProgram {
+            prog_id: 7,
+            proc_id: 8
+        })
+    ));
+}

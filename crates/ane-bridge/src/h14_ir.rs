@@ -1713,6 +1713,15 @@ impl H14Graph {
                         ),
                     });
                 }
+                if u32::try_from(dw.kernel_size).is_err() || u32::try_from(dw.dilation).is_err() {
+                    return Err(IrError::InvalidAttribute {
+                        op: "DepthwiseConv1d",
+                        detail: format!(
+                            "kernel_size={} or dilation={} exceeds u32 wire range",
+                            dw.kernel_size, dw.dilation
+                        ),
+                    });
+                }
                 let inp = self.require_tensor(dw.input)?;
                 let wt = self.require_tensor(dw.weight)?;
                 let out = self.require_tensor(dw.output)?;
@@ -2467,6 +2476,9 @@ fn eval_matmul_conv1x1(
         .numel()
         .ok_or(IrError::SizeOverflow("MatMulConv1x1 output numel"))?;
     let mut out = vec![0.0f32; out_numel];
+    let int8_mac = precision == EvalPrecision::H14Fp16AccumFp32
+        && inp_desc.dtype == DType::Int8
+        && wt_desc.dtype == DType::Int8;
 
     match op.form {
         MatMulForm::Conv1x1 => {
@@ -2483,16 +2495,32 @@ fn eval_matmul_conv1x1(
                     let w_row = co * c_in;
                     let out_plane = (b * c_out + co) * spatial;
                     for s in 0..spatial {
-                        let mut acc = 0.0f32;
-                        for ci in 0..c_in {
-                            let x_val = inp[(b * c_in + ci) * spatial + s];
-                            let w_val = wt[w_row + ci];
-                            if op.accumulate_fp32 || precision == EvalPrecision::Fp32Reference {
-                                acc += x_val * w_val;
-                            } else {
-                                acc = quantize_f32_to_f16(acc + quantize_f32_to_f16(x_val * w_val));
+                        let acc = if int8_mac {
+                            let mut acc_i32 = 0i32;
+                            for ci in 0..c_in {
+                                let x_val = inp[(b * c_in + ci) * spatial + s]
+                                    .round()
+                                    .clamp(-128.0, 127.0)
+                                    as i32;
+                                let w_val = wt[w_row + ci].round().clamp(-128.0, 127.0) as i32;
+                                acc_i32 = acc_i32.saturating_add(x_val * w_val);
                             }
-                        }
+                            acc_i32 as f32
+                        } else {
+                            let mut acc_f = 0.0f32;
+                            for ci in 0..c_in {
+                                let x_val = inp[(b * c_in + ci) * spatial + s];
+                                let w_val = wt[w_row + ci];
+                                if op.accumulate_fp32 || precision == EvalPrecision::Fp32Reference {
+                                    acc_f += x_val * w_val;
+                                } else {
+                                    acc_f = quantize_f32_to_f16(
+                                        acc_f + quantize_f32_to_f16(x_val * w_val),
+                                    );
+                                }
+                            }
+                            acc_f
+                        };
                         let val = acc * op.weight_scale + b_val;
                         out[out_plane + s] = maybe_quantize(val, out_desc.dtype, precision);
                     }
@@ -2516,22 +2544,43 @@ fn eval_matmul_conv1x1(
 
                     for i in 0..m {
                         for j in 0..n {
-                            let mut acc = 0.0f32;
-                            for p in 0..k {
-                                let a_val = inp[a_base + i * k + p];
-                                let w_val = if op.transpose_rhs {
-                                    wt[w_base + j * k + p]
-                                } else {
-                                    wt[w_base + p * n + j]
-                                };
-                                if op.accumulate_fp32 || precision == EvalPrecision::Fp32Reference {
-                                    acc += a_val * w_val;
-                                } else {
-                                    acc = quantize_f32_to_f16(
-                                        acc + quantize_f32_to_f16(a_val * w_val),
-                                    );
+                            let acc = if int8_mac {
+                                let mut acc_i32 = 0i32;
+                                for p in 0..k {
+                                    let a_val = inp[a_base + i * k + p]
+                                        .round()
+                                        .clamp(-128.0, 127.0)
+                                        as i32;
+                                    let w_raw = if op.transpose_rhs {
+                                        wt[w_base + j * k + p]
+                                    } else {
+                                        wt[w_base + p * n + j]
+                                    };
+                                    let w_val = w_raw.round().clamp(-128.0, 127.0) as i32;
+                                    acc_i32 = acc_i32.saturating_add(a_val * w_val);
                                 }
-                            }
+                                acc_i32 as f32
+                            } else {
+                                let mut acc_f = 0.0f32;
+                                for p in 0..k {
+                                    let a_val = inp[a_base + i * k + p];
+                                    let w_val = if op.transpose_rhs {
+                                        wt[w_base + j * k + p]
+                                    } else {
+                                        wt[w_base + p * n + j]
+                                    };
+                                    if op.accumulate_fp32
+                                        || precision == EvalPrecision::Fp32Reference
+                                    {
+                                        acc_f += a_val * w_val;
+                                    } else {
+                                        acc_f = quantize_f32_to_f16(
+                                            acc_f + quantize_f32_to_f16(a_val * w_val),
+                                        );
+                                    }
+                                }
+                                acc_f
+                            };
                             let b_val = bias.map_or(0.0f32, |bv| bv[j]);
                             let val = acc * op.weight_scale + b_val;
                             out[o_base + i * n + j] =
@@ -3201,5 +3250,60 @@ mod tests {
             assert!((sq / 32.0 - 1.0).abs() < 1e-3);
             assert!((rms_sq / 32.0 - 1.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn int8_matmul_uses_exact_i32_saturating_mac_even_when_accumulate_fp32_false() {
+        // 127 * 127 = 16129 is NOT exactly representable in FP16 (rounds to 16128),
+        // and summing 10 terms = 161290 overflows FP16 (65504) to +inf if rounded through FP16!
+        // Exact i32 saturating MAC must produce 161290.0 exactly in FP32 output.
+        let mut b = H14GraphBuilder::new("int8_mac_no_fp16_round");
+        let a = b
+            .input("a", TensorShape::matrix2d(1, 10), DType::Int8)
+            .unwrap();
+        let w = b
+            .weight("w", TensorShape::matrix2d(1, 10), DType::Int8, Some(vec![127.0; 10]))
+            .unwrap();
+        let y = b
+            .matmul("mm", a, w, None, true, 1.0, DType::Fp32)
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let mut g = b.build().unwrap();
+        if let H14Op::MatMulConv1x1(ref mut m) = g.nodes[0].op {
+            m.accumulate_fp32 = false;
+        }
+        let mut inputs = BTreeMap::new();
+        inputs.insert(a, vec![127.0; 10]);
+
+        let out = eval_graph(&g, &inputs, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        assert_eq!(out[&y], vec![161_290.0]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn depthwise_conv1d_rejects_u32_overflow_kernel_size_and_dilation() {
+        let mut b = H14GraphBuilder::new("dw_u32_range");
+        let x = b
+            .input("x", TensorShape::seq_channels(1, 4, 8), DType::Fp16)
+            .unwrap();
+        let w = b
+            .weight("w", TensorShape::nchw(4, 1, 1, 3), DType::Fp16, None)
+            .unwrap();
+        let y = b
+            .depthwise_conv1d("dw", x, w, None, 1, 1, 1, false, DType::Fp16)
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let mut g = b.build().unwrap();
+
+        if let H14Op::DepthwiseConv1d(ref mut dw) = g.nodes[0].op {
+            dw.dilation = (u32::MAX as usize) + 1;
+        }
+        assert!(matches!(
+            g.validate(),
+            Err(IrError::InvalidAttribute {
+                op: "DepthwiseConv1d",
+                ..
+            })
+        ));
     }
 }

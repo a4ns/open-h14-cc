@@ -133,20 +133,51 @@ impl BufferHandle {
     }
 }
 
+/// Wire format classification of a compiled ANE program image.
+///
+/// Explicitly distinguishes `open-h14-cc`'s clean-room `"H14X"` / `"T41H"` offline IR container
+/// from Apple's proprietary Mach-O (`MH_MAGIC_64`) HWX firmware binaries consumed directly by
+/// `ane_t6021.ko`. [`LiveDrmBackend`] rejects [`Self::OpenH14IrContainer`] by default unless
+/// targeting a compatible simulator shim via [`LiveDrmBackend::with_synthetic_h14x_shim`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProgramFormat {
+    /// Clean-room Open-H14 (`"H14X"` / `"T41H"`) IR & Task-Descriptor container.
+    OpenH14IrContainer,
+    /// Native Apple Mach-O (`MH_MAGIC_64`) HWX firmware binary for `ane_t6021.ko`.
+    AppleMachOHwx,
+}
+
+impl ProgramFormat {
+    /// Classify a raw program payload slice by magic bytes (`MH_MAGIC_64` LE = `0xfeed_facf`).
+    #[must_use]
+    pub fn detect_payload(payload: &[u8]) -> Self {
+        if payload.len() >= 4 && payload[..4] == [0xcf, 0xfa, 0xed, 0xfe] {
+            Self::AppleMachOHwx
+        } else {
+            Self::OpenH14IrContainer
+        }
+    }
+}
+
 /// Compiled H14G ANE program image ready for `DRM_IOCTL_ANE_PROG_LOAD` + `PROC_CREATE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramImage {
     pub label: String,
+    pub format: ProgramFormat,
     pub sections: Vec<DrmAneSection>,
     pub generics: Vec<DrmAneGenericBind>,
-    /// Optional serialized HWX / Task Descriptor binary payload (consumed by loopback/stencil kernels).
+    /// Optional serialized clean-room `"H14X"` IR container or Mach-O HWX payload
+    /// (consumed by loopback/stencil kernels or format guards).
     pub hwx_payload: Vec<u8>,
     /// Peak on-chip H14G SRAM working set declared by the tile scheduler (`<= 32 MiB`).
     pub sram_working_set_bytes: usize,
 }
 
 impl ProgramImage {
-    /// Construct a minimal valid program image with one section and optional HWX payload.
+    /// Construct a minimal valid program image with sections and optional binary payload.
+    ///
+    /// Automatically classifies `format` from `hwx_payload`'s magic bytes (override with
+    /// [`Self::with_format`] when the Mach-O HWX payload resides purely inside a section BO).
     #[must_use]
     pub fn new(
         label: impl Into<String>,
@@ -155,8 +186,10 @@ impl ProgramImage {
         hwx_payload: Vec<u8>,
         sram_working_set_bytes: usize,
     ) -> Self {
+        let format = ProgramFormat::detect_payload(&hwx_payload);
         Self {
             label: label.into(),
+            format,
             sections,
             generics,
             hwx_payload,
@@ -164,7 +197,7 @@ impl ProgramImage {
         }
     }
 
-    /// Construct a single-section loopback program image backed by `section_bo`.
+    /// Construct a single-section program image backed by `section_bo`.
     #[must_use]
     pub fn single_section(
         label: impl Into<String>,
@@ -172,6 +205,7 @@ impl ProgramImage {
         hwx_payload: Vec<u8>,
         sram_working_set_bytes: usize,
     ) -> Self {
+        let format = ProgramFormat::detect_payload(&hwx_payload);
         let sec_size = if hwx_payload.is_empty() {
             section_bo.logical_size
         } else {
@@ -179,11 +213,19 @@ impl ProgramImage {
         };
         Self {
             label: label.into(),
+            format,
             sections: vec![DrmAneSection::new(1, section_bo.bo_handle, sec_size, 0)],
             generics: Vec::new(),
             hwx_payload,
             sram_working_set_bytes,
         }
+    }
+
+    /// Explicitly override the wire format marker on this program image.
+    #[must_use]
+    pub const fn with_format(mut self, format: ProgramFormat) -> Self {
+        self.format = format;
+        self
     }
 
     /// Validate all ABI V2 section & generic bind invariants prior to `PROG_LOAD`.
@@ -398,6 +440,7 @@ pub trait Backend: Send + Sync + 'static {
 pub struct LiveDrmBackend {
     accel_fd: OwnedFd,
     ledger: MemoryLedger,
+    allow_synthetic_h14x_shim: bool,
     dmabuf_fds: RwLock<HashMap<u32, RawFd>>,
     programs: RwLock<HashMap<(u32, u32), ProgramImage>>,
 }
@@ -406,6 +449,7 @@ impl fmt::Debug for LiveDrmBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveDrmBackend")
             .field("accel_fd", &self.accel_fd.as_raw_fd())
+            .field("allow_synthetic_h14x_shim", &self.allow_synthetic_h14x_shim)
             .field("memory", &self.ledger.snapshot())
             .finish()
     }
@@ -413,14 +457,35 @@ impl fmt::Debug for LiveDrmBackend {
 
 impl LiveDrmBackend {
     /// Wrap an already-opened `/dev/accel/accelN` file descriptor with `policy`.
+    ///
+    /// By default rejects clean-room `"H14X"` IR containers ([`ProgramFormat::OpenH14IrContainer`])
+    /// so synthetic offline IR payloads cannot be submitted to `ane_t6021.ko` by mistake.
     #[must_use]
     pub fn from_owned_fd(accel_fd: OwnedFd, policy: MemoryPolicy) -> Self {
         Self {
             accel_fd,
             ledger: MemoryLedger::new(policy),
+            allow_synthetic_h14x_shim: false,
             dmabuf_fds: RwLock::new(HashMap::new()),
             programs: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Opt-in to allowing synthetic clean-room `"H14X"` IR containers when targeting a
+    /// compatible kernel/simulator shim (NEVER Apple's stock `ane_t6021.ko` firmware loader).
+    #[must_use]
+    pub fn with_synthetic_h14x_shim(mut self, allow: bool) -> Self {
+        self.allow_synthetic_h14x_shim = allow;
+        self
+    }
+
+    /// Number of retained loaded program entries currently tracked for reload/unload.
+    #[must_use]
+    pub fn loaded_program_count(&self) -> usize {
+        self.programs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Borrow the underlying accel raw fd.
@@ -530,6 +595,14 @@ impl Backend for LiveDrmBackend {
 
     fn load_program(&self, image: &ProgramImage) -> Result<ProgramHandle, BackendError> {
         image.validate()?;
+        if !self.allow_synthetic_h14x_shim
+            && (image.format == ProgramFormat::OpenH14IrContainer
+                || image.hwx_payload.starts_with(b"H14X"))
+        {
+            return Err(BackendError::Unsupported(
+                "LiveDrmBackend rejects clean-room \"H14X\" IR containers; Apple Mach-O HWX firmware is required unless targeting a simulator shim via with_synthetic_h14x_shim(true)",
+            ));
+        }
         self.ledger
             .record_sram_working_set(image.sram_working_set_bytes)?;
 
@@ -558,6 +631,20 @@ impl Backend for LiveDrmBackend {
         let mut progs = self.programs.write().unwrap_or_else(|e| e.into_inner());
         progs.insert((handle.prog_id, handle.proc_id), image.clone());
         Ok(handle)
+    }
+
+    fn unload_program(&self, program: ProgramHandle) -> Result<(), BackendError> {
+        let removed = {
+            let mut progs = self.programs.write().unwrap_or_else(|e| e.into_inner());
+            progs.remove(&(program.prog_id, program.proc_id))
+        };
+        if removed.is_none() {
+            return Err(BackendError::UnknownProgram {
+                prog_id: program.prog_id,
+                proc_id: program.proc_id,
+            });
+        }
+        Ok(())
     }
 
     fn exec(&self, req: &ExecRequest) -> Result<ExecOutcome, BackendError> {
@@ -592,6 +679,10 @@ impl Backend for LiveDrmBackend {
         };
         let mut reloaded = self.load_program(&image)?;
         reloaded.generation = generation;
+        if (reloaded.prog_id, reloaded.proc_id) != (program.prog_id, program.proc_id) {
+            let mut progs = self.programs.write().unwrap_or_else(|e| e.into_inner());
+            progs.remove(&(program.prog_id, program.proc_id));
+        }
         Ok(reloaded)
     }
 
@@ -811,6 +902,7 @@ pub struct LoopbackBackend {
     program_kernels: RwLock<HashMap<u32, Arc<LoopbackKernel>>>,
     exec_faults: Mutex<VecDeque<FaultStep>>,
     reload_faults: Mutex<VecDeque<Option<i32>>>,
+    sync_faults: Mutex<VecDeque<Option<i32>>>,
     on_exec_hook: RwLock<Option<Arc<ExecProbeHook>>>,
     exec_trace: Mutex<Vec<LoopbackExecTrace>>,
     reload_trace: Mutex<Vec<(ProgramHandle, ProgramHandle)>>,
@@ -841,6 +933,7 @@ impl LoopbackBackend {
             program_kernels: RwLock::new(HashMap::new()),
             exec_faults: Mutex::new(VecDeque::new()),
             reload_faults: Mutex::new(VecDeque::new()),
+            sync_faults: Mutex::new(VecDeque::new()),
             on_exec_hook: RwLock::new(None),
             exec_trace: Mutex::new(Vec::new()),
             reload_trace: Mutex::new(Vec::new()),
@@ -881,6 +974,12 @@ impl LoopbackBackend {
     /// Queue deterministic `reload_program` outcomes (`Some(errno)` fails, `None` succeeds).
     pub fn enqueue_reload_faults(&self, steps: impl IntoIterator<Item = Option<i32>>) {
         let mut q = self.reload_faults.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(steps);
+    }
+
+    /// Queue deterministic `dma_buf_sync` outcomes (`Some(errno)` fails, `None` succeeds).
+    pub fn enqueue_sync_faults(&self, steps: impl IntoIterator<Item = Option<i32>>) {
+        let mut q = self.sync_faults.lock().unwrap_or_else(|e| e.into_inner());
         q.extend(steps);
     }
 
@@ -1023,6 +1122,14 @@ impl Backend for LoopbackBackend {
 
     fn dma_buf_sync(&self, handle: BufferHandle, flags: u64) -> Result<(), BackendError> {
         DmaBufSync::new(flags).validate()?;
+        if let Some(Some(errno)) = self
+            .sync_faults
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        {
+            return Err(BackendError::KernelErrno(errno));
+        }
         let bo = self.lookup_bo(handle.bo_handle)?;
         bo.sync_count.fetch_add(1, Ordering::AcqRel);
         let mut trace = self.sync_trace.lock().unwrap_or_else(|e| e.into_inner());

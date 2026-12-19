@@ -383,19 +383,52 @@ impl<B: Backend> ReadbackGuard<B> {
     }
 
     /// Close `DMA_BUF_SYNC_END | READ`, release the slot back to `Idle`, and return the audit trail.
+    ///
+    /// Leaves `self.released == false` until after `entry.busy = false` and `slot_cvar`
+    /// notification succeed (aborting and releasing the slot cleanly on any sync or handoff
+    /// error), preventing permanent PingPong slot deadlock.
     pub fn finish(mut self) -> Result<HandoffAuditRecord, RuntimeError> {
-        self.released = true;
         let sync_flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        let mut first_sync_err: Option<RuntimeError> = None;
         for bo in &self.output_bos {
-            self.shared.backend.dma_buf_sync(*bo, sync_flags)?;
+            if let Err(err) = self.shared.backend.dma_buf_sync(*bo, sync_flags)
+                && first_sync_err.is_none()
+            {
+                first_sync_err = Some(RuntimeError::Backend(err));
+            }
+        }
+        if let Some(err) = first_sync_err {
+            let errno = err.to_fence_errno();
+            let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = &mut slots[self.slot.index()];
+            let _ = entry.machine.abort_to_idle(errno);
+            entry.busy = false;
+            self.released = true;
+            self.shared.slot_cvar.notify_all();
+            return Err(err);
         }
         let mut slots = self.shared.slots.lock().unwrap_or_else(|e| e.into_inner());
         let entry = &mut slots[self.slot.index()];
-        entry.machine.end_dma_buf_sync(sync_flags)?;
-        let audit = entry.machine.release_to_idle()?;
-        entry.busy = false;
-        self.shared.slot_cvar.notify_all();
-        Ok(audit)
+        match entry
+            .machine
+            .end_dma_buf_sync(sync_flags)
+            .and_then(|()| entry.machine.release_to_idle())
+        {
+            Ok(audit) => {
+                entry.busy = false;
+                self.released = true;
+                self.shared.slot_cvar.notify_all();
+                Ok(audit)
+            }
+            Err(handoff_err) => {
+                let err = RuntimeError::Handoff(handoff_err);
+                let _ = entry.machine.abort_to_idle(err.to_fence_errno());
+                entry.busy = false;
+                self.released = true;
+                self.shared.slot_cvar.notify_all();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1017,6 +1050,11 @@ impl<B: Backend> PingPongRuntime<B> {
         Ok(self.shared.backend.load_program(image)?)
     }
 
+    /// Unload a previously loaded program through the active backend, releasing retained state.
+    pub fn unload_program(&self, program: ProgramHandle) -> Result<(), RuntimeError> {
+        Ok(self.shared.backend.unload_program(program)?)
+    }
+
     /// Read bytes from a host-accessible BO (for offline/loopback consumers after completion).
     pub fn read_bo(
         &self,
@@ -1340,6 +1378,7 @@ fn execute_work_item<B: Backend>(shared: &Arc<RuntimeShared<B>>, item: WorkItem<
         .clone()
         .unwrap_or_else(|| SoftwareSyncFence::new(format!("ane-slot{}-sub{submission_id}", slot.index())));
 
+    let mut slot_released = false;
     let result = run_slot_pipeline(
         shared,
         slot,
@@ -1347,6 +1386,7 @@ fn execute_work_item<B: Backend>(shared: &Arc<RuntimeShared<B>>, item: WorkItem<
         queue_wait_duration,
         submission,
         Arc::clone(&completion_fence),
+        &mut slot_released,
     );
 
     match result {
@@ -1359,7 +1399,9 @@ fn execute_work_item<B: Backend>(shared: &Arc<RuntimeShared<B>>, item: WorkItem<
             let errno = err.to_fence_errno();
             let _ = completion_fence.signal_error(errno);
             shared.failed_jobs.fetch_add(1, Ordering::AcqRel);
-            shared.abort_and_release_slot(slot, errno);
+            if !slot_released {
+                shared.abort_and_release_slot(slot, errno);
+            }
             completion.complete(Err(err));
         }
     }
@@ -1372,6 +1414,7 @@ fn run_slot_pipeline<B: Backend>(
     queue_wait_duration: Duration,
     mut submission: RuntimeSubmission,
     completion_fence: Arc<SoftwareSyncFence>,
+    slot_released: &mut bool,
 ) -> Result<RuntimeReceipt<B>, RuntimeError> {
     // 1. Wait on incoming producer `sync_file` / timeline / AMX prep latch.
     let fence_wait_start = Instant::now();
@@ -1453,7 +1496,7 @@ fn run_slot_pipeline<B: Backend>(
         }
     };
 
-    // 4. Exit `ExecutingAne -> SignalingHandoff`, signal completion fence, timeline, eventfd.
+    // 4. Exit `ExecutingAne -> SignalingHandoff` and verify zero AGX GPU VRAM BEFORE signaling.
     {
         let mut slots = shared.slots.lock().unwrap_or_else(|e| e.into_inner());
         slots[slot.index()]
@@ -1461,32 +1504,27 @@ fn run_slot_pipeline<B: Backend>(
             .exit_ane_exec(retried_after_reset)?;
     }
 
-    let _ = completion_fence.signal_ok();
-    if let Some((ref timeline, value)) = submission.signal_timeline {
-        timeline.signal(value)?;
-    }
-    if let Some(ref efd) = submission.wakeup_eventfd {
-        efd.signal(1)
-            .map_err(|err| RuntimeError::SignalFailed(format!("eventfd: {err}")))?;
-    }
-
-    {
-        let mut slots = shared.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots[slot.index()].machine.signal_output_handoff(1)?;
-    }
-
     let memory_snapshot = shared.backend.memory_snapshot();
     memory_snapshot.assert_zero_agx_vram()?;
     let fw_generation = shared.fw_generation.load(Ordering::Acquire);
 
-    // 5. Complete CPU readback coherency bracket according to `ReadbackMode`.
+    // 5. Perform DMA-BUF CPU read coherency sync (and for `AutoRelease`, complete slot release)
+    //    STRICTLY BEFORE signaling `timeline`, `wakeup_eventfd`, and `completion_fence` so woken
+    //    consumers always observe coherent output BOs and any sync error cleanly faults the fence.
     let start_read = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
     let end_read = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
 
     match submission.readback_mode {
         ReadbackMode::AutoRelease => {
+            let mut started_count = 0usize;
             for bo in &submission.output_bos {
-                shared.backend.dma_buf_sync(*bo, start_read)?;
+                if let Err(err) = shared.backend.dma_buf_sync(*bo, start_read) {
+                    for prev in &submission.output_bos[..started_count] {
+                        let _ = shared.backend.dma_buf_sync(*prev, end_read);
+                    }
+                    return Err(RuntimeError::Backend(err));
+                }
+                started_count += 1;
             }
             for bo in &submission.output_bos {
                 shared.backend.dma_buf_sync(*bo, end_read)?;
@@ -1494,14 +1532,26 @@ fn run_slot_pipeline<B: Backend>(
             let audit = {
                 let mut slots = shared.slots.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = &mut slots[slot.index()];
+                entry.machine.signal_output_handoff(1)?;
                 entry.machine.begin_dma_buf_sync(start_read)?;
                 entry.machine.end_dma_buf_sync(end_read)?;
                 let audit = entry.machine.release_to_idle()?;
-                // Release slot BEFORE waking the caller so immediate resubmission never races!
+                // Release slot BEFORE waking consumers so immediate resubmission never races.
                 entry.busy = false;
+                *slot_released = true;
                 shared.slot_cvar.notify_all();
                 audit
             };
+
+            if let Some((ref timeline, value)) = submission.signal_timeline {
+                timeline.signal(value)?;
+            }
+            if let Some(ref efd) = submission.wakeup_eventfd {
+                efd.signal(1)
+                    .map_err(|err| RuntimeError::SignalFailed(format!("eventfd: {err}")))?;
+            }
+            let _ = completion_fence.signal_ok();
+
             Ok(RuntimeReceipt {
                 slot,
                 submission_id,
@@ -1519,13 +1569,49 @@ fn run_slot_pipeline<B: Backend>(
             })
         }
         ReadbackMode::ExplicitReadback => {
+            let mut started_count = 0usize;
             for bo in &submission.output_bos {
-                shared.backend.dma_buf_sync(*bo, start_read)?;
+                if let Err(err) = shared.backend.dma_buf_sync(*bo, start_read) {
+                    for prev in &submission.output_bos[..started_count] {
+                        let _ = shared.backend.dma_buf_sync(*prev, end_read);
+                    }
+                    return Err(RuntimeError::Backend(err));
+                }
+                started_count += 1;
             }
-            {
+            let state_res = {
                 let mut slots = shared.slots.lock().unwrap_or_else(|e| e.into_inner());
-                slots[slot.index()].machine.begin_dma_buf_sync(start_read)?;
+                let entry = &mut slots[slot.index()];
+                entry
+                    .machine
+                    .signal_output_handoff(1)
+                    .and_then(|()| entry.machine.begin_dma_buf_sync(start_read))
+            };
+            if let Err(handoff_err) = state_res {
+                for bo in &submission.output_bos {
+                    let _ = shared.backend.dma_buf_sync(*bo, end_read);
+                }
+                return Err(RuntimeError::Handoff(handoff_err));
             }
+
+            if let Some((ref timeline, value)) = submission.signal_timeline
+                && let Err(err) = timeline.signal(value)
+            {
+                for bo in &submission.output_bos {
+                    let _ = shared.backend.dma_buf_sync(*bo, end_read);
+                }
+                return Err(RuntimeError::from(err));
+            }
+            if let Some(ref efd) = submission.wakeup_eventfd
+                && let Err(err) = efd.signal(1)
+            {
+                for bo in &submission.output_bos {
+                    let _ = shared.backend.dma_buf_sync(*bo, end_read);
+                }
+                return Err(RuntimeError::SignalFailed(format!("eventfd: {err}")));
+            }
+            let _ = completion_fence.signal_ok();
+
             let guard = ReadbackGuard {
                 shared: Arc::clone(shared),
                 slot,

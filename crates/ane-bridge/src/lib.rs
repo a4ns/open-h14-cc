@@ -37,7 +37,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -685,20 +685,45 @@ fn ioctl_ptr<T>(fd: RawFd, req: IoctlReq, data: *mut T) -> io::Result<()> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RetainedDrmProgram {
+    sections: Vec<DrmAneSection>,
+    generics: Vec<DrmAneGenericBind>,
+}
+
 /// Live `DRM_ANE_ABI_V2` ioctl driver bound to a caller-opened `/dev/accel/accelN` fd.
 ///
 /// This type NEVER loads or unblacklists `ane_t6021`; callers must explicitly
 /// supply an already-opened accel file descriptor (e.g., on an `ANE-Lab` boot).
+/// Retains loaded `(sections, generics)` descriptors so [`AneExecutor::reload_program`]
+/// can re-issue `DRM_IOCTL_ANE_PROG_LOAD` + `DRM_IOCTL_ANE_PROC_CREATE` after a
+/// `hung_stop=1` firmware reset.
 #[derive(Debug)]
 pub struct LiveDrmAneExecutor {
     fd: OwnedFd,
+    allow_synthetic_h14x_shim: bool,
+    programs_by_prog: Mutex<HashMap<u32, RetainedDrmProgram>>,
+    procs_to_prog: Mutex<HashMap<(u32, u32), u32>>,
 }
 
 impl LiveDrmAneExecutor {
     /// Wrap an already-opened `/dev/accel/accelN` file descriptor.
     #[must_use]
     pub fn from_owned_fd(fd: OwnedFd) -> Self {
-        Self { fd }
+        Self {
+            fd,
+            allow_synthetic_h14x_shim: false,
+            programs_by_prog: Mutex::new(HashMap::new()),
+            procs_to_prog: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Opt-in to allowing synthetic clean-room `"H14X"` IR containers when targeting a
+    /// compatible kernel/simulator shim (default `false`: rejects synthetic `"H14X"`).
+    #[must_use]
+    pub fn with_synthetic_h14x_shim(mut self, allow: bool) -> Self {
+        self.allow_synthetic_h14x_shim = allow;
+        self
     }
 
     /// Borrow the underlying accel raw fd.
@@ -733,7 +758,27 @@ impl LiveDrmAneExecutor {
         ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_ANE_BO_FREE, &mut req)
     }
 
-    /// Load `1..=9` firmware program sections via `DRM_IOCTL_ANE_PROG_LOAD`.
+    /// Load `1..=9` firmware program sections via `DRM_IOCTL_ANE_PROG_LOAD`, rejecting
+    /// clean-room `"H14X"` containers unless [`Self::with_synthetic_h14x_shim`] was enabled.
+    pub fn prog_load_with_format(
+        &self,
+        format: pingpong_runtime::ProgramFormat,
+        sections: &[DrmAneSection],
+        generics: &[DrmAneGenericBind],
+    ) -> io::Result<u32> {
+        if !self.allow_synthetic_h14x_shim
+            && format == pingpong_runtime::ProgramFormat::OpenH14IrContainer
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "LiveDrmAneExecutor rejects clean-room \"H14X\" IR containers; Apple Mach-O HWX firmware is required unless targeting a simulator shim",
+            ));
+        }
+        self.prog_load(sections, generics)
+    }
+
+    /// Load `1..=9` firmware program sections via `DRM_IOCTL_ANE_PROG_LOAD`, retaining
+    /// the descriptor slices for `hung_stop=1` reload recovery.
     pub fn prog_load(
         &self,
         sections: &[DrmAneSection],
@@ -751,6 +796,17 @@ impl LiveDrmAneExecutor {
         req.validate_request()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
         ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_ANE_PROG_LOAD, &mut req)?;
+        let mut progs = self
+            .programs_by_prog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        progs.insert(
+            req.prog_id_out,
+            RetainedDrmProgram {
+                sections: sections.to_vec(),
+                generics: generics.to_vec(),
+            },
+        );
         Ok(req.prog_id_out)
     }
 
@@ -758,7 +814,31 @@ impl LiveDrmAneExecutor {
     pub fn proc_create(&self, prog_id: u32) -> io::Result<u32> {
         let mut req = DrmAneProcCreate::new(prog_id);
         ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_ANE_PROC_CREATE, &mut req)?;
+        let mut procs = self
+            .procs_to_prog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        procs.insert((prog_id, req.proc_id_out), prog_id);
         Ok(req.proc_id_out)
+    }
+
+    /// Drop retained reload metadata for `(prog_id, proc_id)` once unloaded.
+    pub fn unload_program(&self, prog_id: u32, proc_id: u32) -> bool {
+        let mut procs = self
+            .procs_to_prog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let removed = procs.remove(&(prog_id, proc_id)).is_some();
+        let still_referenced = procs.values().any(|&p| p == prog_id);
+        drop(procs);
+        if removed && !still_referenced {
+            let mut progs = self
+                .programs_by_prog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            progs.remove(&prog_id);
+        }
+        removed
     }
 }
 
@@ -781,6 +861,38 @@ impl AneExecutor for LiveDrmAneExecutor {
         }
         ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_ANE_EXEC, &mut live_cmd)
             .map_err(|err| err.raw_os_error().unwrap_or(EIO))
+    }
+
+    fn reload_program(
+        &mut self,
+        prog_id: u32,
+        proc_id: u32,
+        _generation: u64,
+    ) -> Result<(u32, u32), i32> {
+        let lookup_prog_id = {
+            let procs = self
+                .procs_to_prog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            procs.get(&(prog_id, proc_id)).copied().unwrap_or(prog_id)
+        };
+        let retained = {
+            let progs = self
+                .programs_by_prog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            progs.get(&lookup_prog_id).cloned().ok_or(22)? // EINVAL: unknown program
+        };
+        let new_prog_id = self
+            .prog_load(&retained.sections, &retained.generics)
+            .map_err(|err| err.raw_os_error().unwrap_or(EIO))?;
+        let new_proc_id = self
+            .proc_create(new_prog_id)
+            .map_err(|err| err.raw_os_error().unwrap_or(EIO))?;
+        if (new_prog_id, new_proc_id) != (prog_id, proc_id) {
+            self.unload_program(prog_id, proc_id);
+        }
+        Ok((new_prog_id, new_proc_id))
     }
 }
 
@@ -1710,5 +1822,27 @@ mod tests {
         let topo = discover_cpu_topology();
         assert!(!topo.efficiency_cores.is_empty());
         assert!(host_page_size() >= 4096);
+    }
+
+    #[test]
+    fn live_drm_executor_rejects_synthetic_h14x_and_unknown_reload() {
+        let dev_null = fs::File::open("/dev/null").expect("open /dev/null");
+        let mut exec = LiveDrmAneExecutor::from_owned_fd(dev_null.into());
+        let sec = [DrmAneSection::new(1, 1, 4096, 0)];
+
+        // Clean-room H14X container must be rejected by default without issuing any ioctl.
+        let err = exec
+            .prog_load_with_format(
+                pingpong_runtime::ProgramFormat::OpenH14IrContainer,
+                &sec,
+                &[],
+            )
+            .expect_err("must reject synthetic H14X container");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        // Reloading an unknown (prog_id, proc_id) must fail with EINVAL (22) instead of
+        // silently returning stale invalidated handles.
+        assert_eq!(exec.reload_program(99, 100, 2), Err(22));
+        assert!(!exec.unload_program(99, 100));
     }
 }

@@ -1,6 +1,11 @@
 //! `h14-cc` — Safe Offline Apple M2 H14G (`T8112`) Compiler, Bit-Accurate Simulator,
 //! Audio-DSP Workload Runner & `QF_BV` SMT-LIB2 SRAM Safety Exporter.
 //!
+//! **FORMAT BOUNDARY:**
+//! `h14-cc` emits `open-h14-cc`'s clean-room `"H14X"` / `"T41H"` IR & Task-Descriptor
+//! container paired with live-verified `ane_t6021` `DRM_ANE_ABI_V2` UAPI struct layouts.
+//! It does **NOT** emit Apple's proprietary Mach-O (`MH_MAGIC_64`) HWX firmware binaries.
+//!
 //! **STRICT SAFETY GUARDRAIL:**
 //! - `#![forbid(unsafe_code)]`
 //! - SAFE OFFLINE ONLY: NEVER loads, `modprobe`s, or unblacklists `ane_t6021`.
@@ -37,12 +42,13 @@ use ane_bridge::{discover_cpu_topology, host_page_size};
 fn usage() -> &'static str {
     concat!(
         "h14-cc — Safe Offline Open-H14 Compiler, Audio-DSP Workload & Bit-Accurate Simulator\n",
+        "         (Emits clean-room \"H14X\"/\"T41H\" IR containers, NOT Apple Mach-O HWX firmware)\n",
         "\n",
         "USAGE:\n",
         "  h14-cc status [--json]              Verify ane_t6021 safely blacklisted/unloaded & show H14 specs\n",
         "  h14-cc compile-audio-dsp [--json]   Compile & simulate Soz 16 kHz / 20 ms voice-enhancement block\n",
         "  h14-cc kill-gate [--json]           Run 5-op StencilANE differential gate + H14 tile simulator suite\n",
-        "  h14-cc emit-smt <out-dir>           Emit QF_BV SMT-LIB2 SRAM safety & negative-overlap obligations\n",
+        "  h14-cc emit-smt <out-dir>           Emit QF_BV SMT-LIB2 SRAM safety & negative soundness witnesses\n",
         "  h14-cc --version                    Print compiler version\n",
         "  h14-cc --help                       Show this help\n",
     )

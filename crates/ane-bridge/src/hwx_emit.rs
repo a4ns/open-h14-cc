@@ -1,18 +1,25 @@
-//! Clean-room Apple H14G (`T8112` / M2 ANE) Task Descriptor & HWX Binary Emitter + Disassembler.
+//! Clean-room Open-H14 (`"H14X"` / `"T41H"`) IR/Task-Descriptor Container Emitter,
+//! Verifier & Disassembler for Apple M2 H14G (`T8112`).
 //!
-//! Serializes validated [`H14Graph`]s and `<= 32 MiB` static SRAM [`TileSchedule`]s into
-//! deterministic, checksummed H14G HWX binary containers and `128 B` (`32 x u32`) H14G Task
-//! Descriptor (`TD`) streams matching the live verified `ane_t6021` Linux 7.3 UAPI ABI structs
-//! in [`ane_abi`]:
+//! **Format Boundary (Clean-Room IR Container vs. Apple Proprietary HWX):**
+//! This module emits `open-h14-cc`'s open clean-room `"H14X"` container and `128 B`
+//! (`32 x u32`) `"T41H"` Task Descriptor (`TD`) wire stream for offline compilation,
+//! Z3 `QF_BV` SRAM safety verification, and bit-accurate `32 MiB` SRAM simulation.
+//! It is **NOT** Apple's proprietary Mach-O (`MH_MAGIC_64`) HWX firmware binary format
+//! (`h14_ane_fw_bia_j4xx.macho`) consumed directly by `ane_t6021.ko`. Live DRM backends
+//! reject synthetic `"H14X"` payloads by default unless targeting a compatible shim.
 //!
-//! - **ABI V2 (`DRM_ANE_ABI_V2`, H14G `ane_t6021.ko`):** Emits validated `1..=9`
+//! Section/bind/IO UAPI descriptors emitted alongside the container conform strictly to
+//! the live verified `ane_t6021` Linux 7.3 UAPI ABI structs in [`ane_abi`]:
+//!
+//! - **ABI V2 (`DRM_ANE_ABI_V2`, H14G `ane_t6021.ko`):** Projects validated `1..=9`
 //!   [`DrmAneSection`] descriptors, `0..=64` [`DrmAneGenericBind`] descriptors, `1..=64`
 //!   [`DrmAneExecIo`] descriptors, `16 KiB`-aligned [`DrmAneBoInit`], [`DrmAneProgLoad`],
 //!   [`DrmAneProcCreate`], and [`DrmAneExec`] request plans with strict zero-padding/flags.
-//! - **ABI V3 (`DRM_ANE_ABI_V3`, H16/H17) & V1 (`DRM_ANE_ABI_V1`, H13) projections:**
+//! - **ABI V3 (`DRM_ANE_ABI_V3`, H16/H17) & V1 (`DRM_ANE_ABI_V1`, H13) layout projections:**
 //!   Sections `1..=4` (`Generic`, `Operation`, `Procedure`, `TextProperties`) satisfy
 //!   `DRM_ANE_H16_SECTION_MIN (0x28)..=DRM_ANE_H16_SECTION_MAX (0x10000)` and 4-byte alignment
-//!   for [`DrmAneH16Section`], while the TD microcode stream satisfies V1 [`DrmAneSubmit`] bounds.
+//!   for [`DrmAneH16Section`], while the TD stream satisfies V1 [`DrmAneSubmit`] bounds.
 //! - **Bit-exact round-trip & disassembler:** [`decode_hwx`] strictly verifies magic, ABI/chip
 //!   contract, header/payload/section/TD IEEE CRC-32 checksums, non-overlapping aligned bounds,
 //!   zero reserved/padding bytes, `<= 32 MiB` SRAM, and `0 B` AGX GPU VRAM. [`encode_decoded_hwx`]
@@ -23,7 +30,7 @@
 
 use core::fmt;
 use core::mem::size_of;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use ane_abi::{
@@ -34,8 +41,8 @@ use ane_abi::{
     DRM_ANE_H16_SECTION_TEXT_PROPERTIES, DRM_ANE_H16_SECTIONS, DRM_ANE_MAX_BINDS,
     DRM_ANE_MAX_SECTIONS, DRM_ANE_TILE_COUNT, DrmAneBoInit, DrmAneExec, DrmAneExecIo,
     DrmAneGenericBind, DrmAneH16Section, DrmAneProcCreate, DrmAneProgLoad, DrmAneSection,
-    DrmAneSubmit, H14_DART_FLUSH_MAX_RATIO_PCT, H14_ISLAND_MIN_US, H14_SAFE_SRAM_CAP_BYTES,
-    H14_SRAM_BYTES, M2_PAGE_SIZE,
+    DrmAneSubmit, H14_DART_FLUSH_MAX_RATIO_PCT, H14_ISLAND_MIN_US, H14_SAFE_BO_TOTAL_MAX_MB,
+    H14_SAFE_SRAM_CAP_BYTES, H14_SRAM_BYTES, M2_PAGE_SIZE,
 };
 
 use crate::h14_ir::{
@@ -46,18 +53,19 @@ use crate::h14_ir::{
     pack_f32_slice_to_f16_le, unpack_f16_le_to_f32,
 };
 use crate::tile_scheduler::{
-    BufferKind, H14_HARD_SRAM_LIMIT_BYTES, ScheduleError, ScheduledTile, SramAllocation,
-    TileSchedule,
+    BufferKind, H14_HARD_SRAM_LIMIT_BYTES, OperandSlot, ScheduleError, ScheduledTile,
+    SramSpanRecord, TileSchedule, TileStrategy, verify_sram_span_records,
 };
 
 // ============================================================================
-// Clean-Room H14G HWX & Task Descriptor Wire Constants
+// Clean-Room Open-H14 ("H14X" / "T41H") IR Container Wire Constants
+// (Distinct from Apple proprietary Mach-O MH_MAGIC_64 HWX firmware binaries)
 // ============================================================================
 
-/// 4-byte HWX container magic (`"H14X"`).
+/// 4-byte clean-room Open-H14 IR container magic (`"H14X"`, NOT Apple Mach-O `MH_MAGIC_64`).
 pub const HWX_MAGIC: [u8; 4] = *b"H14X";
 
-/// HWX container format version (aligned with `DRM_ANE_ABI_V2`).
+/// Clean-room `"H14X"` IR container format version (paired with `DRM_ANE_ABI_V2` UAPI layouts).
 pub const HWX_FORMAT_VERSION: u16 = 2;
 
 /// Fixed HWX file header size in bytes (`64 B`, H14G cacheline aligned).
@@ -66,7 +74,7 @@ pub const HWX_HEADER_SIZE: usize = 64;
 /// Fixed HWX section directory entry size in bytes (`32 B`).
 pub const HWX_SECTION_ENTRY_SIZE: usize = 32;
 
-/// 4-byte little-endian H14G Task Descriptor word-0 magic (`"T41H"` / `0x4831_3454`).
+/// 4-byte little-endian clean-room H14 Task Descriptor word-0 magic (`"T41H"` / `0x4831_3454`).
 pub const HWX_TD_MAGIC: u32 = 0x4831_3454;
 
 /// Fixed H14G Task Descriptor size in bytes (`128 B` = `32 x u32` words).
@@ -89,6 +97,21 @@ pub const HWX_MAX_TD_COUNT: usize = 0xffff;
 
 /// Defensive maximum HWX binary payload size accepted by [`decode_hwx`] (`64 MiB`).
 pub const HWX_MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Defensive maximum tensor directory entries accepted by [`decode_hwx`].
+pub const HWX_MAX_TENSORS: usize = 65_536;
+
+/// Defensive maximum `SramPlan` allocation records accepted by [`decode_hwx`].
+pub const HWX_MAX_SRAM_ALLOCS: usize = 65_536;
+
+/// Defensive maximum elements per tensor (`67,108,864` elements = `64 MiB` `Int8` / `32 Mi` `Fp16` / `16 Mi` `Fp32`).
+pub const HWX_MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
+
+/// Defensive maximum per-tensor host BO allocation accepted by [`decode_hwx`] (`64 MiB`).
+pub const HWX_MAX_TENSOR_HOST_BO_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Defensive maximum cumulative host BO bytes across all tensors (`512 MiB`, `H14_SAFE_BO_TOTAL_MAX_MB`).
+pub const HWX_MAX_TOTAL_HOST_BO_BYTES: u64 = (H14_SAFE_BO_TOTAL_MAX_MB as u64) * 1024 * 1024;
 
 /// Maximum graph name length in UTF-8 bytes stored inside Section 1 (`Generic`).
 pub const HWX_MAX_GRAPH_NAME_BYTES: usize = 256;
@@ -147,11 +170,20 @@ pub const PROP_FLAG_IS_TILED: u32 = 1 << 1;
 pub const PROP_FLAG_DOUBLE_BUFFER_PINGPONG: u32 = 1 << 2;
 /// Graph exercises all 5 Week-4 StencilANE kill-gate opcodes.
 pub const PROP_FLAG_COVERS_ALL_FIVE_OPS: u32 = 1 << 3;
+/// Schedule uses Strategy 1 fused spatial tiling along `TensorAxis::W`.
+pub const PROP_FLAG_STRATEGY_FUSED_W: u32 = 1 << 4;
+/// Schedule uses Strategy 1 fused spatial tiling along `TensorAxis::H`.
+pub const PROP_FLAG_STRATEGY_FUSED_H: u32 = 1 << 5;
+/// Schedule uses Strategy 2 per-op 3D `(M, N, K)` / channel / slice tiling.
+pub const PROP_FLAG_STRATEGY_PER_OP_3D: u32 = 1 << 6;
 /// Bitmask of all defined `property_flags` bits.
 pub const PROP_FLAGS_VALID_MASK: u32 = PROP_FLAG_MEETS_ISLAND_FLOOR
     | PROP_FLAG_IS_TILED
     | PROP_FLAG_DOUBLE_BUFFER_PINGPONG
-    | PROP_FLAG_COVERS_ALL_FIVE_OPS;
+    | PROP_FLAG_COVERS_ALL_FIVE_OPS
+    | PROP_FLAG_STRATEGY_FUSED_W
+    | PROP_FLAG_STRATEGY_FUSED_H
+    | PROP_FLAG_STRATEGY_PER_OP_3D;
 
 // Compile-time checks pinning our wire sizes to `ane-abi` UAPI struct sizes.
 const _: () = {
@@ -810,10 +842,10 @@ impl H14TaskDescriptor {
                     });
                 }
                 let weight_scale = f32::from_bits(self.param0_bits);
-                if !weight_scale.is_finite() {
+                if !weight_scale.is_finite() || weight_scale == 0.0 {
                     return Err(HwxError::InvalidTaskDescriptor {
                         td_index: idx,
-                        detail: "MatMulConv1x1 weight_scale must be finite".to_string(),
+                        detail: "MatMulConv1x1 weight_scale must be finite non-zero".to_string(),
                     });
                 }
                 if self.param1_bits != 0 {
@@ -900,10 +932,16 @@ impl H14TaskDescriptor {
                 if (self.subop_flags & !0x07) != 0 {
                     return Err(HwxError::NonZeroReservedField("td.subop_flags(Softmax)"));
                 }
-                if TensorAxis::from_u8(self.subop_flags & 0x03).is_none() {
+                let Some(axis) = TensorAxis::from_u8(self.subop_flags & 0x03) else {
                     return Err(HwxError::InvalidTaskDescriptor {
                         td_index: idx,
                         detail: "invalid Softmax axis".to_string(),
+                    });
+                };
+                if (self.subop_flags & (1 << 2)) != 0 && axis != TensorAxis::W {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "Softmax causal_mask requires axis == TensorAxis::W".to_string(),
                     });
                 }
                 if self.src1_tensor_id != HWX_NO_ID || self.src2_tensor_id != HWX_NO_ID {
@@ -990,7 +1028,257 @@ impl H14TaskDescriptor {
             }
         }
 
+        // Verify every present operand's minimum required SRAM span fits strictly within 32 MiB.
+        let (src0_span, src1_span, src2_span, dst_span) = self.min_operand_sram_spans()?;
+        for (field, off, span) in [
+            ("td.src0_sram_span", self.src0_sram_offset, Some(src0_span)),
+            ("td.src1_sram_span", self.src1_sram_offset, src1_span),
+            ("td.src2_sram_span", self.src2_sram_offset, src2_span),
+            ("td.dst_sram_span", self.dst_sram_offset, Some(dst_span)),
+        ] {
+            if let Some(len) = span {
+                let end = u64::from(off)
+                    .checked_add(len)
+                    .ok_or(HwxError::BoundsExceeded {
+                        context: field,
+                        value: u64::MAX,
+                        limit: H14_SRAM_BYTES as u64,
+                    })?;
+                if end > H14_SRAM_BYTES as u64 {
+                    return Err(HwxError::SramLimitExceeded {
+                        required_bytes: end,
+                        limit_bytes: H14_SRAM_BYTES as u64,
+                    });
+                }
+            }
+        }
+
         Ok(())
+    }
+
+    /// Compute conservative minimum guaranteed `ane_padded_bytes` SRAM spans for
+    /// `(src0, src1, src2, dst)` using only the descriptor's own extents and dtypes.
+    pub fn min_operand_sram_spans(&self) -> Result<(u64, Option<u64>, Option<u64>, u64), HwxError> {
+        let out_shape = TensorShape::nchw(
+            self.dim_n as usize,
+            self.dim_c as usize,
+            self.dim_h as usize,
+            self.dim_w as usize,
+        );
+        let full_out_numel = out_shape.numel().ok_or(HwxError::BoundsExceeded {
+            context: "td.out_numel",
+            value: u64::MAX,
+            limit: usize::MAX as u64,
+        })?;
+        let full_out_bytes = out_shape
+            .ane_padded_bytes(self.output_dtype)
+            .ok_or(HwxError::BoundsExceeded {
+                context: "td.dst_bytes",
+                value: u64::MAX,
+                limit: H14_SRAM_BYTES as u64,
+            })?;
+        let tm = self.tile_m_len as usize;
+        let tn = self.tile_n_len as usize;
+        let tk = self.tile_k_len as usize;
+
+        // Take the minimum of all finite candidate byte spans, mapping `None` (usize overflow)
+        // to `usize::MAX` and failing cleanly if every candidate overflows (never falling back to 64 B).
+        let min_span = |candidates: &[Option<usize>], ctx: &'static str| -> Result<u64, HwxError> {
+            let mut best: Option<usize> = None;
+            for &cand in candidates {
+                if let Some(bytes) = cand {
+                    best = Some(match best {
+                        Some(cur) => cur.min(bytes),
+                        None => bytes,
+                    });
+                }
+            }
+            let raw = best.ok_or(HwxError::BoundsExceeded {
+                context: ctx,
+                value: u64::MAX,
+                limit: H14_SRAM_BYTES as u64,
+            })?;
+            Ok(raw.max(H14_SRAM_ALIGN_BYTES) as u64)
+        };
+
+        match self.opcode {
+            OpOpcode::MatMulConv1x1 => {
+                let is_conv1x1 = (self.subop_flags & 0x01) == 0;
+                let batch = if is_conv1x1 {
+                    out_shape.n
+                } else {
+                    out_shape
+                        .n
+                        .checked_mul(out_shape.c)
+                        .ok_or(HwxError::BoundsExceeded {
+                            context: "td.mm.batch",
+                            value: u64::MAX,
+                            limit: usize::MAX as u64,
+                        })?
+                };
+                let m_full = if is_conv1x1 {
+                    out_shape
+                        .h
+                        .checked_mul(out_shape.w)
+                        .ok_or(HwxError::BoundsExceeded {
+                            context: "td.mm.m_full",
+                            value: u64::MAX,
+                            limit: usize::MAX as u64,
+                        })?
+                } else {
+                    out_shape.h
+                };
+                let n_full = if is_conv1x1 { out_shape.c } else { out_shape.w };
+                let k_full = self.aux_k_or_stride as usize;
+                let cur_m = tm.min(m_full).max(1);
+                let cur_n = tn.min(n_full).max(1);
+                let cur_k = tk.min(k_full).max(1);
+
+                let dst_tile =
+                    TensorShape::nchw(batch, 1, cur_m, cur_n).ane_padded_bytes(self.output_dtype);
+                let dst_fused_w = TensorShape::nchw(
+                    out_shape.n,
+                    out_shape.c,
+                    out_shape.h,
+                    out_shape.w.min(tm).max(1),
+                )
+                .ane_padded_bytes(self.output_dtype);
+                let dst_fused_h = TensorShape::nchw(
+                    out_shape.n,
+                    out_shape.c,
+                    out_shape.h.min(tm).max(1),
+                    out_shape.w,
+                )
+                .ane_padded_bytes(self.output_dtype);
+                let dst_span = min_span(
+                    &[Some(full_out_bytes), dst_tile, dst_fused_w, dst_fused_h],
+                    "td.mm.dst_span",
+                )?;
+
+                let src0_tile =
+                    TensorShape::nchw(batch, 1, cur_m, cur_k).ane_padded_bytes(self.input_dtype);
+                let src0_span = if is_conv1x1 {
+                    let src0_full =
+                        TensorShape::nchw(out_shape.n, k_full, out_shape.h, out_shape.w)
+                            .ane_padded_bytes(self.input_dtype);
+                    let src0_fused_w = TensorShape::nchw(
+                        out_shape.n,
+                        k_full,
+                        out_shape.h,
+                        out_shape.w.min(tm).max(1),
+                    )
+                    .ane_padded_bytes(self.input_dtype);
+                    let src0_fused_h = TensorShape::nchw(
+                        out_shape.n,
+                        k_full,
+                        out_shape.h.min(tm).max(1),
+                        out_shape.w,
+                    )
+                    .ane_padded_bytes(self.input_dtype);
+                    min_span(
+                        &[src0_full, src0_tile, src0_fused_w, src0_fused_h],
+                        "td.mm.src0_span",
+                    )?
+                } else {
+                    let src0_full =
+                        TensorShape::nchw(out_shape.n, out_shape.c, out_shape.h, k_full)
+                            .ane_padded_bytes(self.input_dtype);
+                    let src0_fused_h = TensorShape::nchw(
+                        out_shape.n,
+                        out_shape.c,
+                        out_shape.h.min(tm).max(1),
+                        k_full,
+                    )
+                    .ane_padded_bytes(self.input_dtype);
+                    min_span(&[src0_full, src0_tile, src0_fused_h], "td.mm.src0_span")?
+                };
+
+                let src1_full =
+                    TensorShape::conv1x1_weight(n_full, k_full).ane_padded_bytes(DType::Int8);
+                let src1_tile =
+                    TensorShape::nchw(1, 1, cur_n, cur_k).ane_padded_bytes(DType::Int8);
+                let src1_span = Some(min_span(&[src1_full, src1_tile], "td.mm.src1_span")?);
+
+                let src2_span = if self.src2_tensor_id != HWX_NO_ID {
+                    Some(min_span(
+                        &[TensorShape::channel_vec(cur_n).ane_padded_bytes(DType::Int8)],
+                        "td.mm.src2_span",
+                    )?)
+                } else {
+                    None
+                };
+                Ok((src0_span, src1_span, src2_span, dst_span))
+            }
+            OpOpcode::DepthwiseConv1d => {
+                let cur_c = tn.min(out_shape.c).max(1);
+                let cur_w = tm.min(out_shape.w).max(1);
+                let cur_h = out_shape.h.min(tm).max(1);
+                let dst_tile = TensorShape::nchw(out_shape.n, cur_c, out_shape.h, cur_w)
+                    .ane_padded_bytes(self.output_dtype);
+                let dst_fused_h = TensorShape::nchw(out_shape.n, out_shape.c, cur_h, out_shape.w)
+                    .ane_padded_bytes(self.output_dtype);
+                let dst_span = min_span(
+                    &[Some(full_out_bytes), dst_tile, dst_fused_h],
+                    "td.dw.dst_span",
+                )?;
+                let src0_c = TensorShape::nchw(out_shape.n, cur_c, out_shape.h, 1)
+                    .ane_padded_bytes(self.input_dtype);
+                let src0_h = TensorShape::nchw(out_shape.n, out_shape.c, cur_h, 1)
+                    .ane_padded_bytes(self.input_dtype);
+                let src0_span = min_span(&[src0_c, src0_h], "td.dw.src0_span")?;
+                let src1_span = Some(min_span(
+                    &[TensorShape::nchw(
+                        cur_c,
+                        1,
+                        1,
+                        (self.aux_k_or_stride as usize).max(1),
+                    )
+                    .ane_padded_bytes(DType::Int8)],
+                    "td.dw.src1_span",
+                )?);
+                let src2_span = if self.src2_tensor_id != HWX_NO_ID {
+                    Some(min_span(
+                        &[TensorShape::channel_vec(cur_c).ane_padded_bytes(DType::Int8)],
+                        "td.dw.src2_span",
+                    )?)
+                } else {
+                    None
+                };
+                Ok((src0_span, src1_span, src2_span, dst_span))
+            }
+            OpOpcode::LayerNorm
+            | OpOpcode::Softmax
+            | OpOpcode::Activation
+            | OpOpcode::ResidualAdd => {
+                let slice_elems = tm.saturating_mul(tn).min(full_out_numel).max(1);
+                let min_for_dtype = |dt: DType, ctx: &'static str| -> Result<u64, HwxError> {
+                    let full = out_shape.ane_padded_bytes(dt);
+                    let fused_w = TensorShape::nchw(
+                        out_shape.n,
+                        out_shape.c,
+                        out_shape.h,
+                        out_shape.w.min(tm).max(1),
+                    )
+                    .ane_padded_bytes(dt);
+                    let fused_h = TensorShape::nchw(
+                        out_shape.n,
+                        out_shape.c,
+                        out_shape.h.min(tm).max(1),
+                        out_shape.w,
+                    )
+                    .ane_padded_bytes(dt);
+                    let flat_slice = TensorShape::nchw(1, 1, 1, slice_elems).ane_padded_bytes(dt);
+                    min_span(&[full, fused_w, fused_h, flat_slice], ctx)
+                };
+                let src0_span = min_for_dtype(self.input_dtype, "td.elem.src0_span")?;
+                let dst_span = min_for_dtype(self.output_dtype, "td.elem.dst_span")?;
+                let src1_span =
+                    (self.src1_tensor_id != HWX_NO_ID).then_some(H14_SRAM_ALIGN_BYTES as u64);
+                let src2_span =
+                    (self.src2_tensor_id != HWX_NO_ID).then_some(H14_SRAM_ALIGN_BYTES as u64);
+                Ok((src0_span, src1_span, src2_span, dst_span))
+            }
+        }
     }
 
     /// Reconstruct the exact [`H14Op`] encoded inside this Task Descriptor.
@@ -1382,6 +1670,8 @@ pub struct HwxTileRecord {
     pub dma_out_bytes: u32,
     pub first_td_index: u32,
     pub td_count: u32,
+    /// Physical SRAM bank base offset (`0` for Bank 0; `per_tile_budget` for Bank 1 in PingPong).
+    pub sram_bank_base_offset: u32,
 }
 
 /// Parsed `64 B` Section 4 (`__TEXT,__text_props`) dispatch & cost-model properties.
@@ -1587,6 +1877,23 @@ impl DecodedHwx {
             && self.header.agx_gpu_vram_bytes == 0
     }
 
+    /// Return the exact [`TileStrategy`] recorded in Section 4 (`TextProperties`).
+    #[must_use]
+    pub const fn tile_strategy(&self) -> TileStrategy {
+        let flags = self.text_properties.property_flags;
+        if (flags & PROP_FLAG_STRATEGY_FUSED_W) != 0 {
+            TileStrategy::FusedSpatial(TensorAxis::W)
+        } else if (flags & PROP_FLAG_STRATEGY_FUSED_H) != 0 {
+            TileStrategy::FusedSpatial(TensorAxis::H)
+        } else if (flags & PROP_FLAG_STRATEGY_PER_OP_3D) != 0 {
+            TileStrategy::PerOp3d
+        } else if (flags & PROP_FLAG_IS_TILED) != 0 {
+            TileStrategy::PerOp3d
+        } else {
+            TileStrategy::Untiled
+        }
+    }
+
     /// Reconstruct an owned, validated `ane_t6021` ABI V2 [`UapiProgramPlan`] for `program_bo_handle`.
     pub fn to_uapi_program_plan(&self, program_bo_handle: u32) -> Result<UapiProgramPlan, HwxError> {
         if program_bo_handle == 0 {
@@ -1672,29 +1979,69 @@ impl DecodedHwx {
             });
         }
 
-        // Recover unique topological nodes from Task Descriptors (handling multi-tile repeats).
-        let mut nodes_by_id: BTreeMap<NodeId, H14Node> = BTreeMap::new();
+        // Recover unique topological nodes from Task Descriptors (handling multi-tile repeats
+        // and K-split biased MatMul where bias is only set on the final K-tile).
+        let mut nodes_by_id: BTreeMap<NodeId, (H14Node, bool)> = BTreeMap::new();
         for td in &self.task_descriptors {
             let op = td.to_h14_op()?;
             let nid = NodeId(td.node_id);
-            if let Some(existing) = nodes_by_id.get(&nid) {
+            let is_last_k_mm = td.opcode == OpOpcode::MatMulConv1x1
+                && (u64::from(td.tile_k_start) + u64::from(td.tile_k_len)
+                    == u64::from(td.aux_k_or_stride));
+            if let Some((existing, saw_final_k)) = nodes_by_id.get_mut(&nid) {
                 if existing.op != op {
-                    return Err(HwxError::InvalidTaskDescriptor {
-                        td_index: td.td_index as usize,
-                        detail: format!(
-                            "tiled TD for NodeId({}) disagrees with earlier tile op definition",
-                            nid.0
-                        ),
-                    });
+                    let k_split_bias_merge_ok = match (&mut existing.op, &op) {
+                        (H14Op::MatMulConv1x1(em), H14Op::MatMulConv1x1(nm))
+                            if em.form == nm.form
+                                && em.input == nm.input
+                                && em.weight == nm.weight
+                                && em.output == nm.output
+                                && em.transpose_rhs == nm.transpose_rhs
+                                && em.weight_scale.to_bits() == nm.weight_scale.to_bits()
+                                && em.accumulate_fp32 == nm.accumulate_fp32 =>
+                        {
+                            if is_last_k_mm {
+                                if !*saw_final_k && em.bias.is_none() {
+                                    em.bias = nm.bias;
+                                    *saw_final_k = true;
+                                    true
+                                } else {
+                                    em.bias == nm.bias
+                                }
+                            } else {
+                                // Non-last K-tile must omit bias.
+                                nm.bias.is_none()
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !k_split_bias_merge_ok {
+                        return Err(HwxError::InvalidTaskDescriptor {
+                            td_index: td.td_index as usize,
+                            detail: format!(
+                                "tiled TD for NodeId({}) disagrees with earlier tile op definition",
+                                nid.0
+                            ),
+                        });
+                    }
+                } else if is_last_k_mm {
+                    *saw_final_k = true;
                 }
             } else {
                 nodes_by_id.insert(
                     nid,
-                    H14Node {
-                        id: nid,
-                        name: format!("n{}_{}", nid.0, td.opcode.mnemonic().to_ascii_lowercase()),
-                        op,
-                    },
+                    (
+                        H14Node {
+                            id: nid,
+                            name: format!(
+                                "n{}_{}",
+                                nid.0,
+                                td.opcode.mnemonic().to_ascii_lowercase()
+                            ),
+                            op,
+                        },
+                        is_last_k_mm,
+                    ),
                 );
             }
         }
@@ -1713,7 +2060,7 @@ impl DecodedHwx {
         let graph = H14Graph {
             name: self.generic.graph_name.clone(),
             tensors,
-            nodes: nodes_by_id.into_values().collect(),
+            nodes: nodes_by_id.into_values().map(|(n, _)| n).collect(),
             inputs: self.generic.inputs.clone(),
             outputs: self.generic.outputs.clone(),
         };
@@ -1785,7 +2132,9 @@ impl HwxBinary {
         self.bytes.get(start..end)
     }
 
-    /// Project Sections `1..=4` into validated ABI V3 [`DrmAneH16Section`] descriptors.
+    /// Project Sections `1..=4` of the clean-room `"H14X"` container into ABI V3
+    /// [`DrmAneH16Section`] layout descriptors (for offline ABI verification or compatible
+    /// simulator shims; NOT Apple proprietary Mach-O HWX firmware for `DRM_IOCTL_ANE_H16_LOAD`).
     ///
     /// Fails cleanly if any of Sections `1..=4` exceeds the ABI V3 `64 KiB` cap
     /// (`DRM_ANE_H16_SECTION_MAX`).
@@ -2069,6 +2418,18 @@ pub fn compile_and_emit(
     if summary.covers_all_five_stencil_ops {
         property_flags |= PROP_FLAG_COVERS_ALL_FIVE_OPS;
     }
+    match schedule.strategy {
+        TileStrategy::Untiled => {}
+        TileStrategy::FusedSpatial(TensorAxis::W) => {
+            property_flags |= PROP_FLAG_IS_TILED | PROP_FLAG_STRATEGY_FUSED_W;
+        }
+        TileStrategy::FusedSpatial(TensorAxis::H) => {
+            property_flags |= PROP_FLAG_IS_TILED | PROP_FLAG_STRATEGY_FUSED_H;
+        }
+        TileStrategy::FusedSpatial(_) | TileStrategy::PerOp3d => {
+            property_flags |= PROP_FLAG_IS_TILED | PROP_FLAG_STRATEGY_PER_OP_3D;
+        }
+    }
 
     let text_properties = HwxTextProperties {
         default_priority: config.default_priority,
@@ -2096,11 +2457,11 @@ pub fn compile_and_emit(
             tensor_id: alloc.tensor_id,
             owner_node: alloc.owner_node,
             kind: alloc.kind,
-            sram_offset: alloc.sram_offset as u32,
-            raw_bytes: alloc.raw_bytes as u32,
-            aligned_bytes: alloc.aligned_bytes as u32,
-            start_step: alloc.start_step as u32,
-            end_step: alloc.end_step as u32,
+            sram_offset: checked_u32(alloc.sram_offset, "sram_plan.sram_offset")?,
+            raw_bytes: checked_u32(alloc.raw_bytes, "sram_plan.raw_bytes")?,
+            aligned_bytes: checked_u32(alloc.aligned_bytes, "sram_plan.aligned_bytes")?,
+            start_step: checked_u32(alloc.start_step, "sram_plan.start_step")?,
+            end_step: checked_u32(alloc.end_step, "sram_plan.end_step")?,
             physical_slot_id: alloc.physical_slot_id,
             aliased_from: alloc.aliased_from,
         });
@@ -2193,6 +2554,7 @@ fn lower_schedule_to_tds(
             let is_last_in_tile = local_idx + 1 == ops_in_tile;
             let td = lower_one_node_td(
                 graph,
+                schedule.strategy,
                 tile,
                 node,
                 td_index as u32,
@@ -2204,21 +2566,25 @@ fn lower_schedule_to_tds(
         }
 
         tile_records.push(HwxTileRecord {
-            tile_index: tile.tile_index as u32,
-            op_start: tile.op_start as u32,
-            op_end: tile.op_end as u32,
-            m_start: tile.m_range.start as u32,
-            m_len: tile.m_range.len as u32,
-            n_start: tile.n_range.start as u32,
-            n_len: tile.n_range.len as u32,
-            k_start: tile.k_range.start as u32,
-            k_len: tile.k_range.len as u32,
+            tile_index: checked_u32(tile.tile_index, "tile.tile_index")?,
+            op_start: checked_u32(tile.op_start, "tile.op_start")?,
+            op_end: checked_u32(tile.op_end, "tile.op_end")?,
+            m_start: checked_u32(tile.m_range.start, "tile.m_start")?,
+            m_len: checked_u32(tile.m_range.len, "tile.m_len")?,
+            n_start: checked_u32(tile.n_range.start, "tile.n_start")?,
+            n_len: checked_u32(tile.n_range.len, "tile.n_len")?,
+            k_start: checked_u32(tile.k_range.start, "tile.k_start")?,
+            k_len: checked_u32(tile.k_range.len, "tile.k_len")?,
             accumulate_partial: tile.accumulate_partial,
-            peak_sram_bytes: tile.peak_sram_bytes as u32,
-            dma_in_bytes: tile.dma_in_bytes as u32,
-            dma_out_bytes: tile.dma_out_bytes as u32,
+            peak_sram_bytes: checked_u32(tile.peak_sram_bytes, "tile.peak_sram_bytes")?,
+            dma_in_bytes: checked_u32(tile.dma_in_bytes, "tile.dma_in_bytes")?,
+            dma_out_bytes: checked_u32(tile.dma_out_bytes, "tile.dma_out_bytes")?,
             first_td_index,
-            td_count: ops_in_tile as u32,
+            td_count: checked_u32(ops_in_tile, "tile.td_count")?,
+            sram_bank_base_offset: checked_u32(
+                tile.sram_bank_base_offset,
+                "tile.sram_bank_base_offset",
+            )?,
         });
     }
 
@@ -2228,7 +2594,7 @@ fn lower_schedule_to_tds(
         if idx + 1 < total {
             td.td_flags |= TD_FLAG_CHAIN_NEXT;
             td.td_flags &= !TD_FLAG_FINAL;
-            td.next_td_offset = ((idx + 1) * HWX_TD_SIZE_BYTES) as u32;
+            td.next_td_offset = checked_u32((idx + 1) * HWX_TD_SIZE_BYTES, "td.next_td_offset")?;
         } else {
             td.td_flags &= !TD_FLAG_CHAIN_NEXT;
             td.td_flags |= TD_FLAG_FINAL;
@@ -2240,38 +2606,82 @@ fn lower_schedule_to_tds(
     Ok((tds, tile_records))
 }
 
-fn find_sram_offset(
-    allocs: &[SramAllocation],
-    tensor_id: TensorId,
-    fallback_kind: BufferKind,
-) -> u32 {
-    if let Some(a) = allocs.iter().find(|a| a.tensor_id == Some(tensor_id)) {
-        return a.sram_offset as u32;
-    }
-    if let Some(a) = allocs.iter().find(|a| a.kind == fallback_kind) {
-        return a.sram_offset as u32;
-    }
-    0
+fn checked_u32(value: usize, context: &'static str) -> Result<u32, HwxError> {
+    u32::try_from(value).map_err(|_| HwxError::BoundsExceeded {
+        context,
+        value: value as u64,
+        limit: u64::from(u32::MAX),
+    })
 }
 
-fn find_scratch_span(allocs: &[SramAllocation], node_id: NodeId) -> (u32, u32) {
-    if let Some(a) = allocs
+fn checked_u16(value: usize, context: &'static str) -> Result<u16, HwxError> {
+    u16::try_from(value).map_err(|_| HwxError::BoundsExceeded {
+        context,
+        value: value as u64,
+        limit: u64::from(u16::MAX),
+    })
+}
+
+fn find_sram_offset(
+    tile: &ScheduledTile,
+    strategy: TileStrategy,
+    opcode: OpOpcode,
+    slot: OperandSlot,
+    tensor_id: TensorId,
+    td_index: u32,
+) -> Result<u32, HwxError> {
+    let alloc = tile
+        .allocation_for_operand(strategy, opcode, slot, tensor_id)
+        .ok_or_else(|| HwxError::InvalidTaskDescriptor {
+            td_index: td_index as usize,
+            detail: format!(
+                "tile {} missing exact static SRAM allocation for {:?} TensorId({})",
+                tile.tile_index, slot, tensor_id.0
+            ),
+        })?;
+    let phys = tile
+        .physical_sram_offset(alloc.sram_offset)
+        .ok_or(HwxError::BoundsExceeded {
+            context: "td.physical_sram_offset",
+            value: u64::MAX,
+            limit: H14_HARD_SRAM_LIMIT_BYTES as u64,
+        })?;
+    checked_u32(phys, "td.sram_offset")
+}
+
+fn find_scratch_span(tile: &ScheduledTile, node_id: NodeId) -> Result<(u32, u32), HwxError> {
+    let alloc = tile
+        .sram_allocations
         .iter()
         .find(|a| a.kind == BufferKind::OpScratch && a.owner_node == Some(node_id))
-    {
-        return (a.sram_offset as u32, a.aligned_bytes as u32);
+        .or_else(|| {
+            tile.sram_allocations
+                .iter()
+                .find(|a| a.kind == BufferKind::OpScratch && a.owner_node.is_none())
+        });
+    let Some(a) = alloc else {
+        return Ok((0, 0));
+    };
+    if a.aligned_bytes == 0 {
+        return Ok((0, 0));
     }
-    if let Some(a) = allocs
-        .iter()
-        .find(|a| a.kind == BufferKind::OpScratch && a.owner_node.is_none())
-    {
-        return (a.sram_offset as u32, a.aligned_bytes as u32);
-    }
-    (0, 0)
+    let phys = tile
+        .physical_sram_offset(a.sram_offset)
+        .ok_or(HwxError::BoundsExceeded {
+            context: "td.scratch_physical_offset",
+            value: u64::MAX,
+            limit: H14_HARD_SRAM_LIMIT_BYTES as u64,
+        })?;
+    Ok((
+        checked_u32(phys, "td.scratch_sram_offset")?,
+        checked_u32(a.aligned_bytes, "td.scratch_sram_bytes")?,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_one_node_td(
     graph: &H14Graph,
+    strategy: TileStrategy,
     tile: &ScheduledTile,
     node: &H14Node,
     td_index: u32,
@@ -2279,11 +2689,12 @@ fn lower_one_node_td(
     is_first_in_tile: bool,
     is_last_in_tile: bool,
 ) -> Result<H14TaskDescriptor, HwxError> {
+    let opcode = node.op.opcode();
     let out_id = node.op.output();
     let out_desc = graph.require_tensor(out_id)?;
-    let dst_sram_offset = find_sram_offset(&tile.sram_allocations, out_id, BufferKind::GraphOutput);
-    let (scratch_sram_offset, scratch_sram_bytes) =
-        find_scratch_span(&tile.sram_allocations, node.id);
+    let dst_sram_offset =
+        find_sram_offset(tile, strategy, opcode, OperandSlot::Dst, out_id, td_index)?;
+    let (scratch_sram_offset, scratch_sram_bytes) = find_scratch_span(tile, node.id)?;
 
     let (
         src0_id,
@@ -2296,6 +2707,11 @@ fn lower_one_node_td(
     ) = match &node.op {
         H14Op::MatMulConv1x1(m) => {
             let dims = m.extract_dims(graph)?;
+            let is_last_k = match strategy {
+                TileStrategy::PerOp3d => tile.k_range.end() == dims.k,
+                TileStrategy::Untiled | TileStrategy::FusedSpatial(_) => true,
+            };
+            let apply_bias = m.bias.is_some() && is_last_k;
             let mut flags = (m.form as u8) & 0x01;
             if m.transpose_rhs {
                 flags |= 1 << 1;
@@ -2303,7 +2719,7 @@ fn lower_one_node_td(
             if m.accumulate_fp32 {
                 flags |= 1 << 2;
             }
-            if m.bias.is_some() {
+            if apply_bias {
                 flags |= 1 << 3;
             }
             if tile.accumulate_partial {
@@ -2312,19 +2728,22 @@ fn lower_one_node_td(
             (
                 m.input,
                 Some(m.weight),
-                m.bias,
+                if apply_bias { m.bias } else { None },
                 flags,
-                dims.k as u32,
+                checked_u32(dims.k, "td.matmul_k")?,
                 m.weight_scale.to_bits(),
                 0u32,
             )
         }
         H14Op::LayerNorm(ln) => {
             let inp_desc = graph.require_tensor(ln.input)?;
-            let stride = inp_desc
-                .shape
-                .row_stride_bytes(inp_desc.dtype)
-                .unwrap_or(H14_SRAM_ALIGN_BYTES) as u32;
+            let stride = checked_u32(
+                inp_desc
+                    .shape
+                    .row_stride_bytes(inp_desc.dtype)
+                    .unwrap_or(H14_SRAM_ALIGN_BYTES),
+                "td.layernorm_stride",
+            )?;
             let mut flags = (ln.axis as u8) & 0x03;
             if ln.rms_norm {
                 flags |= 1 << 2;
@@ -2347,25 +2766,42 @@ fn lower_one_node_td(
         }
         H14Op::Activation(act) => {
             let inp_desc = graph.require_tensor(act.input)?;
-            let stride = inp_desc
-                .shape
-                .row_stride_bytes(inp_desc.dtype)
-                .unwrap_or(H14_SRAM_ALIGN_BYTES) as u32;
-            let src0_off = find_sram_offset(&tile.sram_allocations, act.input, BufferKind::GraphInput);
+            let stride = checked_u32(
+                inp_desc
+                    .shape
+                    .row_stride_bytes(inp_desc.dtype)
+                    .unwrap_or(H14_SRAM_ALIGN_BYTES),
+                "td.activation_stride",
+            )?;
+            let src0_off = find_sram_offset(
+                tile,
+                strategy,
+                OpOpcode::Activation,
+                OperandSlot::Src0,
+                act.input,
+                td_index,
+            )?;
             let kind_u8 = act.kind as u8;
-            let mut flags =
-                (kind_u8 & 0x03) | (((act.approx as u8) & 0x03) << 2) | (((kind_u8 >> 2) & 0x01) << 5);
-            if src0_off == dst_sram_offset && tile.sram_allocations.iter().any(|a| a.tensor_id == Some(out_id) && a.aliased_from.is_some()) {
+            let mut flags = (kind_u8 & 0x03)
+                | (((act.approx as u8) & 0x03) << 2)
+                | (((kind_u8 >> 2) & 0x01) << 5);
+            let out_aliased = tile
+                .allocation_for_operand(strategy, OpOpcode::Activation, OperandSlot::Dst, out_id)
+                .is_some_and(|a| a.aliased_from.is_some());
+            if src0_off == dst_sram_offset && out_aliased && inp_desc.dtype == out_desc.dtype {
                 flags |= 1 << 4;
             }
             (act.input, None, None, flags, stride, 0u32, 0u32)
         }
         H14Op::Softmax(sm) => {
             let inp_desc = graph.require_tensor(sm.input)?;
-            let stride = inp_desc
-                .shape
-                .row_stride_bytes(inp_desc.dtype)
-                .unwrap_or(H14_SRAM_ALIGN_BYTES) as u32;
+            let stride = checked_u32(
+                inp_desc
+                    .shape
+                    .row_stride_bytes(inp_desc.dtype)
+                    .unwrap_or(H14_SRAM_ALIGN_BYTES),
+                "td.softmax_stride",
+            )?;
             let mut flags = (sm.axis as u8) & 0x03;
             if sm.causal_mask {
                 flags |= 1 << 2;
@@ -2382,16 +2818,29 @@ fn lower_one_node_td(
         }
         H14Op::ResidualAdd(add) => {
             let lhs_desc = graph.require_tensor(add.lhs)?;
-            let stride = lhs_desc
-                .shape
-                .row_stride_bytes(lhs_desc.dtype)
-                .unwrap_or(H14_SRAM_ALIGN_BYTES) as u32;
-            let src0_off = find_sram_offset(&tile.sram_allocations, add.lhs, BufferKind::GraphInput);
+            let stride = checked_u32(
+                lhs_desc
+                    .shape
+                    .row_stride_bytes(lhs_desc.dtype)
+                    .unwrap_or(H14_SRAM_ALIGN_BYTES),
+                "td.residual_add_stride",
+            )?;
+            let src0_off = find_sram_offset(
+                tile,
+                strategy,
+                OpOpcode::ResidualAdd,
+                OperandSlot::Src0,
+                add.lhs,
+                td_index,
+            )?;
             let mut flags = 0u8;
             if add.allow_inplace_lhs {
                 flags |= 1 << 0;
             }
-            if src0_off == dst_sram_offset && tile.sram_allocations.iter().any(|a| a.tensor_id == Some(out_id) && a.aliased_from.is_some()) {
+            let out_aliased = tile
+                .allocation_for_operand(strategy, OpOpcode::ResidualAdd, OperandSlot::Dst, out_id)
+                .is_some_and(|a| a.aliased_from.is_some());
+            if src0_off == dst_sram_offset && out_aliased && lhs_desc.dtype == out_desc.dtype {
                 flags |= 1 << 1;
             }
             (
@@ -2415,33 +2864,35 @@ fn lower_one_node_td(
             if dw.causal {
                 flags |= 1 << 2;
             }
-            let param0 = (dw.stride as u32 & 0xffff) | (((dw.padding as u32) & 0xffff) << 16);
+            let stride_u16 = checked_u16(dw.stride, "td.dw_stride")?;
+            let pad_u16 = checked_u16(dw.padding, "td.dw_padding")?;
+            let param0 = u32::from(stride_u16) | (u32::from(pad_u16) << 16);
             (
                 dw.input,
                 Some(dw.weight),
                 dw.bias,
                 flags,
-                dw.kernel_size as u32,
+                checked_u32(dw.kernel_size, "td.dw_kernel_size")?,
                 param0,
-                dw.dilation as u32,
+                checked_u32(dw.dilation, "td.dw_dilation")?,
             )
         }
     };
 
     let src0_desc = graph.require_tensor(src0_id)?;
     let src0_sram_offset =
-        find_sram_offset(&tile.sram_allocations, src0_id, BufferKind::GraphInput);
+        find_sram_offset(tile, strategy, opcode, OperandSlot::Src0, src0_id, td_index)?;
     let (src1_tensor_id, src1_sram_offset) = match src1_opt {
         Some(id) => (
             id.0,
-            find_sram_offset(&tile.sram_allocations, id, BufferKind::Weight),
+            find_sram_offset(tile, strategy, opcode, OperandSlot::Src1, id, td_index)?,
         ),
         None => (HWX_NO_ID, 0),
     };
     let (src2_tensor_id, src2_sram_offset) = match src2_opt {
         Some(id) => (
             id.0,
-            find_sram_offset(&tile.sram_allocations, id, BufferKind::Weight),
+            find_sram_offset(tile, strategy, opcode, OperandSlot::Src2, id, td_index)?,
         ),
         None => (HWX_NO_ID, 0),
     };
@@ -2458,12 +2909,12 @@ fn lower_one_node_td(
     }
 
     let dma_in_bytes = if is_first_in_tile {
-        tile.dma_in_bytes as u32
+        checked_u32(tile.dma_in_bytes, "td.dma_in_bytes")?
     } else {
         0
     };
     let dma_out_bytes = if is_last_in_tile {
-        tile.dma_out_bytes as u32
+        checked_u32(tile.dma_out_bytes, "td.dma_out_bytes")?
     } else {
         0
     };
@@ -2471,7 +2922,7 @@ fn lower_one_node_td(
     Ok(H14TaskDescriptor {
         td_index,
         node_id: node.id.0,
-        tile_index: tile.tile_index as u32,
+        tile_index: checked_u32(tile.tile_index, "td.tile_index")?,
         opcode: node.op.opcode(),
         subop_flags,
         input_dtype: src0_desc.dtype,
@@ -2488,17 +2939,17 @@ fn lower_one_node_td(
         dst_sram_offset,
         scratch_sram_offset,
         scratch_sram_bytes,
-        dim_n: out_desc.shape.n as u32,
-        dim_c: out_desc.shape.c as u32,
-        dim_h: out_desc.shape.h as u32,
-        dim_w: out_desc.shape.w as u32,
+        dim_n: checked_u32(out_desc.shape.n, "td.dim_n")?,
+        dim_c: checked_u32(out_desc.shape.c, "td.dim_c")?,
+        dim_h: checked_u32(out_desc.shape.h, "td.dim_h")?,
+        dim_w: checked_u32(out_desc.shape.w, "td.dim_w")?,
         aux_k_or_stride,
-        tile_m_start: tile.m_range.start as u32,
-        tile_m_len: tile.m_range.len as u32,
-        tile_n_start: tile.n_range.start as u32,
-        tile_n_len: tile.n_range.len as u32,
-        tile_k_start: tile.k_range.start as u32,
-        tile_k_len: tile.k_range.len as u32,
+        tile_m_start: checked_u32(tile.m_range.start, "td.tile_m_start")?,
+        tile_m_len: checked_u32(tile.m_range.len, "td.tile_m_len")?,
+        tile_n_start: checked_u32(tile.n_range.start, "td.tile_n_start")?,
+        tile_n_len: checked_u32(tile.n_range.len, "td.tile_n_len")?,
+        tile_k_start: checked_u32(tile.k_range.start, "td.tile_k_start")?,
+        tile_k_len: checked_u32(tile.k_range.len, "td.tile_k_len")?,
         param0_bits,
         param1_bits,
         dma_in_bytes,
@@ -3154,7 +3605,7 @@ pub fn decode_hwx(bytes: &[u8]) -> Result<DecodedHwx, HwxError> {
         });
     }
 
-    Ok(DecodedHwx {
+    let decoded = DecodedHwx {
         header,
         section_headers,
         generic,
@@ -3165,7 +3616,1000 @@ pub fn decode_hwx(bytes: &[u8]) -> Result<DecodedHwx, HwxError> {
         exec_io,
         generic_binds,
         sram_plan,
-    })
+    };
+
+    // Verify every tile and decoded TD's metadata, tile extents, bank/budget containment,
+    // and pairwise intra-TD SRAM non-overlap using O(log T) tensor lookups.
+    if decoded.generic.sram_budget_bytes != decoded.text_properties.sram_budget_bytes
+        || decoded.sram_plan.sram_budget_bytes != decoded.text_properties.sram_budget_bytes
+    {
+        return Err(HwxError::MalformedPayload {
+            section: "TextProperties",
+            detail: format!(
+                "sram_budget_bytes mismatch across Generic ({}), TextProperties ({}), and SramPlan ({})",
+                decoded.generic.sram_budget_bytes,
+                decoded.text_properties.sram_budget_bytes,
+                decoded.sram_plan.sram_budget_bytes
+            ),
+        });
+    }
+
+    let tensor_map: BTreeMap<TensorId, &HwxTensorRecord> = decoded
+        .generic
+        .tensors
+        .iter()
+        .map(|t| (t.tensor_id, t))
+        .collect();
+
+    let strategy = decoded.tile_strategy();
+    let align_bytes = decoded.text_properties.sram_align_bytes as usize;
+    let align_u64 = align_bytes as u64;
+    let sram_budget = u64::from(decoded.text_properties.sram_budget_bytes);
+    let pingpong =
+        (decoded.text_properties.property_flags & PROP_FLAG_DOUBLE_BUFFER_PINGPONG) != 0;
+    let per_tile_cap = if pingpong {
+        ((sram_budget / 2) / align_u64) * align_u64
+    } else {
+        sram_budget
+    };
+    if per_tile_cap < align_u64 {
+        return Err(HwxError::SramLimitExceeded {
+            required_bytes: align_u64,
+            limit_bytes: sram_budget,
+        });
+    }
+    if u64::from(decoded.header.peak_sram_bytes) > sram_budget {
+        return Err(HwxError::SramLimitExceeded {
+            required_bytes: u64::from(decoded.header.peak_sram_bytes),
+            limit_bytes: sram_budget,
+        });
+    }
+
+    for (t_pos, tile) in decoded.tiles.iter().enumerate() {
+        let bank_base = u64::from(tile.sram_bank_base_offset);
+        if !bank_base.is_multiple_of(align_u64) {
+            return Err(HwxError::AlignmentViolation {
+                context: "procedure.tile.sram_bank_base_offset",
+                value: bank_base,
+                align: align_u64,
+            });
+        }
+        if pingpong && decoded.tiles.len() >= 2 {
+            if bank_base != 0 && bank_base != per_tile_cap {
+                return Err(HwxError::MalformedPayload {
+                    section: "Procedure",
+                    detail: format!(
+                        "tile {} has invalid PingPong bank base {bank_base:#x} (expected 0 or {per_tile_cap:#x})",
+                        tile.tile_index
+                    ),
+                });
+            }
+        } else if bank_base != 0 {
+            return Err(HwxError::MalformedPayload {
+                section: "Procedure",
+                detail: format!(
+                    "tile {} has non-zero bank base {bank_base:#x} without dual-bank PingPong",
+                    tile.tile_index
+                ),
+            });
+        }
+        if u64::from(tile.peak_sram_bytes) > per_tile_cap {
+            return Err(HwxError::SramLimitExceeded {
+                required_bytes: u64::from(tile.peak_sram_bytes),
+                limit_bytes: per_tile_cap,
+            });
+        }
+        let bank_end = bank_base
+            .checked_add(per_tile_cap)
+            .ok_or(HwxError::BoundsExceeded {
+                context: "procedure.tile.bank_end",
+                value: u64::MAX,
+                limit: sram_budget,
+            })?;
+        if bank_end > sram_budget || bank_end > H14_HARD_SRAM_LIMIT_BYTES as u64 {
+            return Err(HwxError::SramLimitExceeded {
+                required_bytes: bank_end,
+                limit_bytes: sram_budget.min(H14_HARD_SRAM_LIMIT_BYTES as u64),
+            });
+        }
+        if strategy == TileStrategy::PerOp3d && tile.td_count != 1 {
+            return Err(HwxError::MalformedPayload {
+                section: "Procedure",
+                detail: format!(
+                    "PerOp3d tile {} must execute exactly 1 TD, got {}",
+                    tile.tile_index, tile.td_count
+                ),
+            });
+        }
+        if tile.accumulate_partial {
+            if t_pos == 0 {
+                return Err(HwxError::MalformedPayload {
+                    section: "Procedure",
+                    detail: "tile 0 cannot set accumulate_partial=true".to_string(),
+                });
+            }
+            let prev = &decoded.tiles[t_pos - 1];
+            let prev_k_end = u64::from(prev.k_start).checked_add(u64::from(prev.k_len));
+            if prev.op_start != tile.op_start
+                || prev.op_end != tile.op_end
+                || prev.m_start != tile.m_start
+                || prev.m_len != tile.m_len
+                || prev.n_start != tile.n_start
+                || prev.n_len != tile.n_len
+                || prev.sram_bank_base_offset != tile.sram_bank_base_offset
+                || prev_k_end != Some(u64::from(tile.k_start))
+            {
+                return Err(HwxError::MalformedPayload {
+                    section: "Procedure",
+                    detail: format!(
+                        "K-split tile {} does not contiguously continue tile {} on same (M,N) and bank",
+                        tile.tile_index, prev.tile_index
+                    ),
+                });
+            }
+        }
+        if let TileStrategy::FusedSpatial(axis) = strategy {
+            let m_end = u64::from(tile.m_start)
+                .checked_add(u64::from(tile.m_len))
+                .ok_or(HwxError::BoundsExceeded {
+                    context: "procedure.tile.m_end",
+                    value: u64::MAX,
+                    limit: u64::from(u32::MAX),
+                })?;
+            for tr in &decoded.generic.tensors {
+                if tr.role != MemoryRole::Weight && m_end > tr.shape.dim(axis) as u64 {
+                    return Err(HwxError::MalformedPayload {
+                        section: "Procedure",
+                        detail: format!(
+                            "FusedSpatial tile {} range {}..{} exceeds TensorId({}) axis {:?}={}",
+                            tile.tile_index,
+                            tile.m_start,
+                            m_end,
+                            tr.tensor_id.0,
+                            axis,
+                            tr.shape.dim(axis)
+                        ),
+                    });
+                }
+            }
+        }
+
+        let td_start = tile.first_td_index as usize;
+        let td_end = td_start + tile.td_count as usize;
+        for td in &decoded.task_descriptors[td_start..td_end] {
+            validate_decoded_td_against_tile(
+                td,
+                tile,
+                &tensor_map,
+                strategy,
+                align_bytes,
+                bank_base,
+                bank_end,
+                sram_budget,
+            )?;
+        }
+    }
+
+    Ok(decoded)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_decoded_td_against_tile(
+    td: &H14TaskDescriptor,
+    tile: &HwxTileRecord,
+    tensor_map: &BTreeMap<TensorId, &HwxTensorRecord>,
+    strategy: TileStrategy,
+    align_bytes: usize,
+    bank_base: u64,
+    bank_end: u64,
+    sram_budget: u64,
+) -> Result<(), HwxError> {
+    let idx = td.td_index as usize;
+    if td.tile_index != tile.tile_index {
+        return Err(HwxError::InvalidTaskDescriptor {
+            td_index: idx,
+            detail: format!(
+                "td.tile_index={} mismatches owning tile {}",
+                td.tile_index, tile.tile_index
+            ),
+        });
+    }
+    if td.tile_m_start != tile.m_start
+        || td.tile_m_len != tile.m_len
+        || td.tile_n_start != tile.n_start
+        || td.tile_n_len != tile.n_len
+        || td.tile_k_start != tile.k_start
+        || td.tile_k_len != tile.k_len
+    {
+        return Err(HwxError::InvalidTaskDescriptor {
+            td_index: idx,
+            detail: format!(
+                "TD tile coordinates disagree with owning HwxTileRecord {}",
+                tile.tile_index
+            ),
+        });
+    }
+
+    let lookup = |raw_id: u32| -> Result<&HwxTensorRecord, HwxError> {
+        tensor_map
+            .get(&TensorId(raw_id))
+            .copied()
+            .ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: format!("unknown TensorId({raw_id}) referenced by TD"),
+            })
+    };
+    let src0_rec = lookup(td.src0_tensor_id)?;
+    let dst_rec = lookup(td.dst_tensor_id)?;
+    let src1_rec = if td.src1_tensor_id != HWX_NO_ID {
+        Some(lookup(td.src1_tensor_id)?)
+    } else {
+        None
+    };
+    let src2_rec = if td.src2_tensor_id != HWX_NO_ID {
+        Some(lookup(td.src2_tensor_id)?)
+    } else {
+        None
+    };
+
+    if td.dim_n as usize != dst_rec.shape.n
+        || td.dim_c as usize != dst_rec.shape.c
+        || td.dim_h as usize != dst_rec.shape.h
+        || td.dim_w as usize != dst_rec.shape.w
+    {
+        return Err(HwxError::InvalidTaskDescriptor {
+            td_index: idx,
+            detail: format!(
+                "TD dims [{}, {}, {}, {}] mismatch dst TensorId({}) shape {:?}",
+                td.dim_n,
+                td.dim_c,
+                td.dim_h,
+                td.dim_w,
+                dst_rec.tensor_id.0,
+                dst_rec.shape.dims()
+            ),
+        });
+    }
+    if td.input_dtype != src0_rec.dtype || td.output_dtype != dst_rec.dtype {
+        return Err(HwxError::InvalidTaskDescriptor {
+            td_index: idx,
+            detail: format!(
+                "TD dtypes ({:?} -> {:?}) mismatch Generic tensor dtypes ({:?} -> {:?})",
+                td.input_dtype, td.output_dtype, src0_rec.dtype, dst_rec.dtype
+            ),
+        });
+    }
+
+    let check_range = |start: u32, len: u32, limit: usize, label: &'static str| -> Result<u64, HwxError> {
+        let end = u64::from(start)
+            .checked_add(u64::from(len))
+            .ok_or(HwxError::BoundsExceeded {
+                context: label,
+                value: u64::MAX,
+                limit: limit as u64,
+            })?;
+        if len == 0 || end > limit as u64 {
+            return Err(HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: format!("{label} range {start}..{end} exceeds extent {limit}"),
+            });
+        }
+        Ok(end)
+    };
+
+    match td.opcode {
+        OpOpcode::MatMulConv1x1 => {
+            let wt_rec = src1_rec.ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: "MatMulConv1x1 missing src1 weight tensor".to_string(),
+            })?;
+            let is_conv1x1 = (td.subop_flags & 0x01) == 0;
+            let transpose_rhs = (td.subop_flags & (1 << 1)) != 0;
+            let (m_full, n_full, k_full) = if is_conv1x1 {
+                if wt_rec.shape.c != src0_rec.shape.c
+                    || wt_rec.shape.h != 1
+                    || wt_rec.shape.w != 1
+                    || dst_rec.shape
+                        != TensorShape::nchw(
+                            src0_rec.shape.n,
+                            wt_rec.shape.n,
+                            src0_rec.shape.h,
+                            src0_rec.shape.w,
+                        )
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "Conv1x1 tensor shapes inconsistent with Generic section"
+                            .to_string(),
+                    });
+                }
+                let m_full =
+                    src0_rec
+                        .shape
+                        .h
+                        .checked_mul(src0_rec.shape.w)
+                        .ok_or(HwxError::BoundsExceeded {
+                            context: "td.conv1x1.m_full",
+                            value: u64::MAX,
+                            limit: usize::MAX as u64,
+                        })?;
+                (m_full, wt_rec.shape.n, src0_rec.shape.c)
+            } else {
+                let (wt_k, n_full) = if transpose_rhs {
+                    (wt_rec.shape.w, wt_rec.shape.h)
+                } else {
+                    (wt_rec.shape.h, wt_rec.shape.w)
+                };
+                if wt_k != src0_rec.shape.w
+                    || (wt_rec.shape.n != 1 && wt_rec.shape.n != src0_rec.shape.n)
+                    || (wt_rec.shape.c != 1 && wt_rec.shape.c != src0_rec.shape.c)
+                    || dst_rec.shape
+                        != TensorShape::nchw(
+                            src0_rec.shape.n,
+                            src0_rec.shape.c,
+                            src0_rec.shape.h,
+                            n_full,
+                        )
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "MatMul tensor shapes inconsistent with Generic section"
+                            .to_string(),
+                    });
+                }
+                (src0_rec.shape.h, n_full, src0_rec.shape.w)
+            };
+            if td.aux_k_or_stride as usize != k_full {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "MatMulConv1x1 aux_k_or_stride={} != tensor K={k_full}",
+                        td.aux_k_or_stride
+                    ),
+                });
+            }
+            if let Some(bias_rec) = src2_rec
+                && bias_rec.shape.numel() != Some(n_full)
+            {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "MatMulConv1x1 bias numel {:?} != N={n_full}",
+                        bias_rec.shape.numel()
+                    ),
+                });
+            }
+            if strategy == TileStrategy::PerOp3d {
+                check_range(td.tile_m_start, td.tile_m_len, m_full, "td.matmul.m")?;
+                check_range(td.tile_n_start, td.tile_n_len, n_full, "td.matmul.n")?;
+                let k_end = check_range(td.tile_k_start, td.tile_k_len, k_full, "td.matmul.k")?;
+                let td_accum = (td.subop_flags & (1 << 4)) != 0;
+                if td_accum != tile.accumulate_partial {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "MatMulConv1x1 accumulate_partial={td_accum} mismatches tile {}",
+                            tile.accumulate_partial
+                        ),
+                    });
+                }
+                if !td_accum && td.tile_k_start != 0 {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "MatMulConv1x1 non-partial K-tile must start at 0, got {}",
+                            td.tile_k_start
+                        ),
+                    });
+                }
+                if k_end < k_full as u64 && td.src2_tensor_id != HWX_NO_ID {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "MatMulConv1x1 non-last K-tile must not set bias src2".to_string(),
+                    });
+                }
+            }
+        }
+        OpOpcode::DepthwiseConv1d => {
+            let wt_rec = src1_rec.ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: "DepthwiseConv1d missing src1 weight tensor".to_string(),
+            })?;
+            let k_sz = td.aux_k_or_stride as usize;
+            if src0_rec.shape.n != dst_rec.shape.n
+                || src0_rec.shape.c != dst_rec.shape.c
+                || src0_rec.shape.h != dst_rec.shape.h
+                || wt_rec.shape != TensorShape::nchw(src0_rec.shape.c, 1, 1, k_sz)
+            {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "DepthwiseConv1d tensor shapes inconsistent with Generic section"
+                        .to_string(),
+                });
+            }
+            if let Some(bias_rec) = src2_rec
+                && bias_rec.shape.numel() != Some(src0_rec.shape.c)
+            {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "DepthwiseConv1d bias numel {:?} != C={}",
+                        bias_rec.shape.numel(),
+                        src0_rec.shape.c
+                    ),
+                });
+            }
+            if strategy == TileStrategy::PerOp3d {
+                check_range(td.tile_m_start, td.tile_m_len, dst_rec.shape.w, "td.dw.w")?;
+                check_range(td.tile_n_start, td.tile_n_len, src0_rec.shape.c, "td.dw.c")?;
+                check_range(td.tile_k_start, td.tile_k_len, k_sz, "td.dw.k")?;
+            }
+        }
+        OpOpcode::LayerNorm => {
+            let axis = TensorAxis::from_u8(td.subop_flags & 0x03).ok_or_else(|| {
+                HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "invalid LayerNorm axis".to_string(),
+                }
+            })?;
+            if src0_rec.shape != dst_rec.shape {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "LayerNorm src0/dst shape mismatch".to_string(),
+                });
+            }
+            let norm_dim = src0_rec.shape.dim(axis);
+            if let Some(g) = src1_rec
+                && g.shape.numel() != Some(norm_dim)
+            {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!("LayerNorm gamma numel {:?} != {norm_dim}", g.shape.numel()),
+                });
+            }
+            if let Some(b) = src2_rec
+                && b.shape.numel() != Some(norm_dim)
+            {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!("LayerNorm beta numel {:?} != {norm_dim}", b.shape.numel()),
+                });
+            }
+            if strategy == TileStrategy::PerOp3d {
+                let numel = src0_rec.shape.numel().ok_or(HwxError::BoundsExceeded {
+                    context: "td.ln.numel",
+                    value: u64::MAX,
+                    limit: HWX_MAX_TENSOR_ELEMENTS as u64,
+                })?;
+                let total_slices = numel / norm_dim.max(1);
+                check_range(td.tile_m_start, td.tile_m_len, total_slices, "td.ln.slices")?;
+                if td.tile_n_start != 0
+                    || td.tile_n_len as usize != norm_dim
+                    || td.tile_k_start != 0
+                    || td.tile_k_len as usize != norm_dim
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!(
+                            "LayerNorm PerOp3d n/k range must match norm_dim={norm_dim}"
+                        ),
+                    });
+                }
+            }
+        }
+        OpOpcode::Softmax => {
+            let axis = TensorAxis::from_u8(td.subop_flags & 0x03).ok_or_else(|| {
+                HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "invalid Softmax axis".to_string(),
+                }
+            })?;
+            if src0_rec.shape != dst_rec.shape {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "Softmax src0/dst shape mismatch".to_string(),
+                });
+            }
+            let sm_dim = src0_rec.shape.dim(axis);
+            if strategy == TileStrategy::PerOp3d {
+                let numel = src0_rec.shape.numel().ok_or(HwxError::BoundsExceeded {
+                    context: "td.sm.numel",
+                    value: u64::MAX,
+                    limit: HWX_MAX_TENSOR_ELEMENTS as u64,
+                })?;
+                let total_slices = numel / sm_dim.max(1);
+                check_range(td.tile_m_start, td.tile_m_len, total_slices, "td.sm.slices")?;
+                if td.tile_n_start != 0
+                    || td.tile_n_len as usize != sm_dim
+                    || td.tile_k_start != 0
+                    || td.tile_k_len as usize != sm_dim
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: format!("Softmax PerOp3d n/k range must match sm_dim={sm_dim}"),
+                    });
+                }
+            }
+        }
+        OpOpcode::Activation => {
+            if src0_rec.shape != dst_rec.shape {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "Activation src0/dst shape mismatch".to_string(),
+                });
+            }
+            if strategy == TileStrategy::PerOp3d {
+                let total_elems = src0_rec.shape.numel().ok_or(HwxError::BoundsExceeded {
+                    context: "td.act.numel",
+                    value: u64::MAX,
+                    limit: HWX_MAX_TENSOR_ELEMENTS as u64,
+                })?;
+                check_range(td.tile_m_start, td.tile_m_len, total_elems, "td.act.elems")?;
+                if td.tile_n_start != 0
+                    || td.tile_n_len != 1
+                    || td.tile_k_start != 0
+                    || td.tile_k_len != 1
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "Activation PerOp3d n/k range must be 0..1".to_string(),
+                    });
+                }
+            }
+        }
+        OpOpcode::ResidualAdd => {
+            let rhs_rec = src1_rec.ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: "ResidualAdd missing src1 rhs tensor".to_string(),
+            })?;
+            if src0_rec.shape != dst_rec.shape {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "ResidualAdd lhs/dst shape mismatch".to_string(),
+                });
+            }
+            let bcast_ok = (rhs_rec.shape.n == 1 || rhs_rec.shape.n == src0_rec.shape.n)
+                && (rhs_rec.shape.c == 1 || rhs_rec.shape.c == src0_rec.shape.c)
+                && (rhs_rec.shape.h == 1 || rhs_rec.shape.h == src0_rec.shape.h)
+                && (rhs_rec.shape.w == 1 || rhs_rec.shape.w == src0_rec.shape.w);
+            if !bcast_ok {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: "ResidualAdd rhs shape not broadcast-compatible with lhs".to_string(),
+                });
+            }
+            if strategy == TileStrategy::PerOp3d {
+                let total_elems = src0_rec.shape.numel().ok_or(HwxError::BoundsExceeded {
+                    context: "td.add.numel",
+                    value: u64::MAX,
+                    limit: HWX_MAX_TENSOR_ELEMENTS as u64,
+                })?;
+                check_range(td.tile_m_start, td.tile_m_len, total_elems, "td.add.elems")?;
+                if td.tile_n_start != 0
+                    || td.tile_n_len != 1
+                    || td.tile_k_start != 0
+                    || td.tile_k_len != 1
+                {
+                    return Err(HwxError::InvalidTaskDescriptor {
+                        td_index: idx,
+                        detail: "ResidualAdd PerOp3d n/k range must be 0..1".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Compute exact operand spans and verify alignment + bank window + budget containment.
+    let (src0_len, src1_len, src2_len, dst_len) =
+        td_operand_sram_spans_with_map(td, tensor_map, strategy, align_bytes)?;
+    let align_u64 = align_bytes as u64;
+    let scratch_span = (td.scratch_sram_bytes > 0).then_some((
+        u64::from(td.scratch_sram_offset),
+        u64::from(td.scratch_sram_bytes),
+    ));
+
+    let check_span = |field: &'static str, off: u64, len: u64| -> Result<(), HwxError> {
+        if !off.is_multiple_of(align_u64) {
+            return Err(HwxError::AlignmentViolation {
+                context: field,
+                value: off,
+                align: align_u64,
+            });
+        }
+        if len == 0 || !len.is_multiple_of(align_u64) {
+            return Err(HwxError::AlignmentViolation {
+                context: field,
+                value: len,
+                align: align_u64,
+            });
+        }
+        let end = off.checked_add(len).ok_or(HwxError::BoundsExceeded {
+            context: field,
+            value: u64::MAX,
+            limit: sram_budget,
+        })?;
+        if off < bank_base || end > bank_end {
+            return Err(HwxError::SramLimitExceeded {
+                required_bytes: end.max(off),
+                limit_bytes: bank_end,
+            });
+        }
+        if end > sram_budget || end > H14_HARD_SRAM_LIMIT_BYTES as u64 {
+            return Err(HwxError::SramLimitExceeded {
+                required_bytes: end,
+                limit_bytes: sram_budget.min(H14_HARD_SRAM_LIMIT_BYTES as u64),
+            });
+        }
+        Ok(())
+    };
+
+    let src0_span = (u64::from(td.src0_sram_offset), src0_len);
+    let dst_span = (u64::from(td.dst_sram_offset), dst_len);
+    let src1_span = src1_len.map(|l| (u64::from(td.src1_sram_offset), l));
+    let src2_span = src2_len.map(|l| (u64::from(td.src2_sram_offset), l));
+
+    check_span("td.src0_sram_span", src0_span.0, src0_span.1)?;
+    if let Some((o, l)) = src1_span {
+        check_span("td.src1_sram_span", o, l)?;
+    }
+    if let Some((o, l)) = src2_span {
+        check_span("td.src2_sram_span", o, l)?;
+    }
+    check_span("td.dst_sram_span", dst_span.0, dst_span.1)?;
+    if let Some((o, l)) = scratch_span {
+        check_span("td.scratch_sram_span", o, l)?;
+    }
+
+    // Enforce pairwise intra-TD SRAM non-overlap across (src0, src1, src2, dst, scratch).
+    let spans_overlap =
+        |a: (u64, u64), b: (u64, u64)| -> bool { a.0 < b.0 + b.1 && b.0 < a.0 + a.1 };
+    let inplace_flagged = match td.opcode {
+        OpOpcode::Activation => (td.subop_flags & (1 << 4)) != 0,
+        OpOpcode::ResidualAdd => (td.subop_flags & (1 << 1)) != 0,
+        _ => false,
+    };
+    let dst_aliases_src0 =
+        inplace_flagged && src0_rec.dtype == dst_rec.dtype && dst_span == src0_span;
+
+    if !dst_aliases_src0 && spans_overlap(dst_span, src0_span) {
+        return Err(HwxError::InvalidTaskDescriptor {
+            td_index: idx,
+            detail: format!(
+                "dst [{:#x}..{:#x}) illegally overlaps src0 [{:#x}..{:#x})",
+                dst_span.0,
+                dst_span.0 + dst_span.1,
+                src0_span.0,
+                src0_span.0 + src0_span.1
+            ),
+        });
+    }
+    if let Some(s1) = src1_span {
+        let dst_s1_shared =
+            dst_aliases_src0 && td.src1_tensor_id == td.src0_tensor_id && s1 == src0_span;
+        if !dst_s1_shared && spans_overlap(dst_span, s1) {
+            return Err(HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: format!(
+                    "dst [{:#x}..{:#x}) illegally overlaps src1 [{:#x}..{:#x})",
+                    dst_span.0,
+                    dst_span.0 + dst_span.1,
+                    s1.0,
+                    s1.0 + s1.1
+                ),
+            });
+        }
+        let src0_src1_shared = td.src0_tensor_id == td.src1_tensor_id
+            && src0_span == s1
+            && (strategy != TileStrategy::PerOp3d || td.opcode == OpOpcode::ResidualAdd);
+        if !src0_src1_shared && spans_overlap(src0_span, s1) {
+            return Err(HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: format!(
+                    "src0 [{:#x}..{:#x}) illegally overlaps src1 [{:#x}..{:#x})",
+                    src0_span.0,
+                    src0_span.0 + src0_span.1,
+                    s1.0,
+                    s1.0 + s1.1
+                ),
+            });
+        }
+    }
+    if let Some(s2) = src2_span {
+        if spans_overlap(dst_span, s2) {
+            return Err(HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: format!(
+                    "dst [{:#x}..{:#x}) illegally overlaps src2 [{:#x}..{:#x})",
+                    dst_span.0,
+                    dst_span.0 + dst_span.1,
+                    s2.0,
+                    s2.0 + s2.1
+                ),
+            });
+        }
+        let src0_src2_shared = td.src0_tensor_id == td.src2_tensor_id
+            && src0_span == s2
+            && strategy != TileStrategy::PerOp3d;
+        if !src0_src2_shared && spans_overlap(src0_span, s2) {
+            return Err(HwxError::InvalidTaskDescriptor {
+                td_index: idx,
+                detail: format!(
+                    "src0 [{:#x}..{:#x}) illegally overlaps src2 [{:#x}..{:#x})",
+                    src0_span.0,
+                    src0_span.0 + src0_span.1,
+                    s2.0,
+                    s2.0 + s2.1
+                ),
+            });
+        }
+        if let Some(s1) = src1_span {
+            let src1_src2_shared = td.src1_tensor_id == td.src2_tensor_id
+                && s1 == s2
+                && (strategy != TileStrategy::PerOp3d || td.opcode == OpOpcode::LayerNorm);
+            if !src1_src2_shared && spans_overlap(s1, s2) {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "src1 [{:#x}..{:#x}) illegally overlaps src2 [{:#x}..{:#x})",
+                        s1.0,
+                        s1.0 + s1.1,
+                        s2.0,
+                        s2.0 + s2.1
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(sc) = scratch_span {
+        for (name, op_span) in [
+            ("src0", Some(src0_span)),
+            ("src1", src1_span),
+            ("src2", src2_span),
+            ("dst", Some(dst_span)),
+        ] {
+            if let Some(s) = op_span
+                && spans_overlap(sc, s)
+            {
+                return Err(HwxError::InvalidTaskDescriptor {
+                    td_index: idx,
+                    detail: format!(
+                        "scratch [{:#x}..{:#x}) illegally overlaps {name} [{:#x}..{:#x})",
+                        sc.0,
+                        sc.0 + sc.1,
+                        s.0,
+                        s.0 + s.1
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Compute the exact `align_bytes`-rounded `ane_padded_bytes` SRAM spans `(src0, src1, src2, dst)`
+/// for `td` using the tensor directory in `generic` and the decoded `strategy`.
+pub fn td_operand_sram_spans(
+    td: &H14TaskDescriptor,
+    generic: &HwxGenericSection,
+    strategy: TileStrategy,
+    align_bytes: usize,
+) -> Result<(u64, Option<u64>, Option<u64>, u64), HwxError> {
+    let tensor_map: BTreeMap<TensorId, &HwxTensorRecord> = generic
+        .tensors
+        .iter()
+        .map(|t| (t.tensor_id, t))
+        .collect();
+    td_operand_sram_spans_with_map(td, &tensor_map, strategy, align_bytes)
+}
+
+/// O(log T) indexed variant of [`td_operand_sram_spans`] using a pre-built tensor directory map.
+pub(crate) fn td_operand_sram_spans_with_map(
+    td: &H14TaskDescriptor,
+    tensor_map: &BTreeMap<TensorId, &HwxTensorRecord>,
+    strategy: TileStrategy,
+    align_bytes: usize,
+) -> Result<(u64, Option<u64>, Option<u64>, u64), HwxError> {
+    let find_tensor = |raw_id: u32| -> Result<&HwxTensorRecord, HwxError> {
+        tensor_map
+            .get(&TensorId(raw_id))
+            .copied()
+            .ok_or_else(|| HwxError::InvalidTaskDescriptor {
+                td_index: td.td_index as usize,
+                detail: format!("unknown TensorId({raw_id}) referenced by TD"),
+            })
+    };
+    let padded_aligned = |shape: TensorShape, dtype: DType, ctx: &'static str| -> Result<u64, HwxError> {
+        let raw = shape
+            .ane_padded_bytes(dtype)
+            .ok_or(HwxError::BoundsExceeded {
+                context: ctx,
+                value: u64::MAX,
+                limit: H14_HARD_SRAM_LIMIT_BYTES as u64,
+            })?;
+        let aligned = checked_align_up(raw, align_bytes).ok_or(HwxError::BoundsExceeded {
+            context: ctx,
+            value: raw as u64,
+            limit: H14_HARD_SRAM_LIMIT_BYTES as u64,
+        })?;
+        Ok(aligned as u64)
+    };
+
+    let src0_rec = find_tensor(td.src0_tensor_id)?;
+    let dst_rec = find_tensor(td.dst_tensor_id)?;
+    let src1_rec = if td.src1_tensor_id != HWX_NO_ID {
+        Some(find_tensor(td.src1_tensor_id)?)
+    } else {
+        None
+    };
+    let src2_rec = if td.src2_tensor_id != HWX_NO_ID {
+        Some(find_tensor(td.src2_tensor_id)?)
+    } else {
+        None
+    };
+
+    match strategy {
+        TileStrategy::Untiled => {
+            let s0 = padded_aligned(src0_rec.shape, src0_rec.dtype, "td.untiled.src0")?;
+            let s1 = match src1_rec {
+                Some(r) => Some(padded_aligned(r.shape, r.dtype, "td.untiled.src1")?),
+                None => None,
+            };
+            let s2 = match src2_rec {
+                Some(r) => Some(padded_aligned(r.shape, r.dtype, "td.untiled.src2")?),
+                None => None,
+            };
+            let dst = padded_aligned(dst_rec.shape, dst_rec.dtype, "td.untiled.dst")?;
+            Ok((s0, s1, s2, dst))
+        }
+        TileStrategy::FusedSpatial(axis) => {
+            let tile_len = td.tile_m_len as usize;
+            let shape_for = |r: &HwxTensorRecord| -> TensorShape {
+                if r.role == MemoryRole::Weight {
+                    r.shape
+                } else {
+                    r.shape.with_dim(axis, tile_len)
+                }
+            };
+            let s0 = padded_aligned(shape_for(src0_rec), src0_rec.dtype, "td.fused.src0")?;
+            let s1 = match src1_rec {
+                Some(r) => Some(padded_aligned(shape_for(r), r.dtype, "td.fused.src1")?),
+                None => None,
+            };
+            let s2 = match src2_rec {
+                Some(r) => Some(padded_aligned(shape_for(r), r.dtype, "td.fused.src2")?),
+                None => None,
+            };
+            let dst = padded_aligned(shape_for(dst_rec), dst_rec.dtype, "td.fused.dst")?;
+            Ok((s0, s1, s2, dst))
+        }
+        TileStrategy::PerOp3d => {
+            let tm = td.tile_m_len as usize;
+            let tn = td.tile_n_len as usize;
+            let tk = td.tile_k_len as usize;
+            match td.opcode {
+                OpOpcode::MatMulConv1x1 => {
+                    let is_conv1x1 = (td.subop_flags & 0x01) == 0;
+                    let batch = if is_conv1x1 {
+                        dst_rec.shape.n
+                    } else {
+                        dst_rec.shape.n.saturating_mul(dst_rec.shape.c)
+                    };
+                    let s0 = padded_aligned(
+                        TensorShape::nchw(batch, 1, tm, tk),
+                        src0_rec.dtype,
+                        "td.perop.mm.src0",
+                    )?;
+                    let s1 = match src1_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::nchw(1, 1, tn, tk),
+                            r.dtype,
+                            "td.perop.mm.src1",
+                        )?),
+                        None => None,
+                    };
+                    let s2 = match src2_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::channel_vec(tn),
+                            r.dtype,
+                            "td.perop.mm.src2",
+                        )?),
+                        None => None,
+                    };
+                    let dst = padded_aligned(
+                        TensorShape::nchw(batch, 1, tm, tn),
+                        dst_rec.dtype,
+                        "td.perop.mm.dst",
+                    )?;
+                    Ok((s0, s1, s2, dst))
+                }
+                OpOpcode::DepthwiseConv1d => {
+                    let s0 = padded_aligned(
+                        TensorShape::nchw(src0_rec.shape.n, tn, src0_rec.shape.h, src0_rec.shape.w),
+                        src0_rec.dtype,
+                        "td.perop.dw.src0",
+                    )?;
+                    let s1 = match src1_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::nchw(tn, 1, 1, tk),
+                            r.dtype,
+                            "td.perop.dw.src1",
+                        )?),
+                        None => None,
+                    };
+                    let s2 = match src2_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::channel_vec(tn),
+                            r.dtype,
+                            "td.perop.dw.src2",
+                        )?),
+                        None => None,
+                    };
+                    let dst = padded_aligned(
+                        TensorShape::nchw(dst_rec.shape.n, tn, dst_rec.shape.h, tm),
+                        dst_rec.dtype,
+                        "td.perop.dw.dst",
+                    )?;
+                    Ok((s0, s1, s2, dst))
+                }
+                OpOpcode::LayerNorm => {
+                    let elems = tm.checked_mul(tn).ok_or(HwxError::BoundsExceeded {
+                        context: "td.perop.ln.elems",
+                        value: u64::MAX,
+                        limit: usize::MAX as u64,
+                    })?;
+                    let slice = TensorShape::nchw(1, 1, 1, elems);
+                    let s0 = padded_aligned(slice, src0_rec.dtype, "td.perop.ln.src0")?;
+                    let s1 = match src1_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::channel_vec(tn),
+                            r.dtype,
+                            "td.perop.ln.src1",
+                        )?),
+                        None => None,
+                    };
+                    let s2 = match src2_rec {
+                        Some(r) => Some(padded_aligned(
+                            TensorShape::channel_vec(tn),
+                            r.dtype,
+                            "td.perop.ln.src2",
+                        )?),
+                        None => None,
+                    };
+                    let dst = padded_aligned(slice, dst_rec.dtype, "td.perop.ln.dst")?;
+                    Ok((s0, s1, s2, dst))
+                }
+                OpOpcode::Softmax | OpOpcode::Activation => {
+                    let elems = tm.checked_mul(tn).ok_or(HwxError::BoundsExceeded {
+                        context: "td.perop.slice.elems",
+                        value: u64::MAX,
+                        limit: usize::MAX as u64,
+                    })?;
+                    let slice = TensorShape::nchw(1, 1, 1, elems);
+                    let s0 = padded_aligned(slice, src0_rec.dtype, "td.perop.slice.src0")?;
+                    let dst = padded_aligned(slice, dst_rec.dtype, "td.perop.slice.dst")?;
+                    Ok((s0, None, None, dst))
+                }
+                OpOpcode::ResidualAdd => {
+                    let slice = TensorShape::nchw(1, 1, 1, tm);
+                    let s0 = padded_aligned(slice, src0_rec.dtype, "td.perop.add.src0")?;
+                    let s1 = match src1_rec {
+                        Some(r) => {
+                            let shape = if r.shape == src0_rec.shape {
+                                slice
+                            } else {
+                                r.shape
+                            };
+                            Some(padded_aligned(shape, r.dtype, "td.perop.add.src1")?)
+                        }
+                        None => None,
+                    };
+                    let dst = padded_aligned(slice, dst_rec.dtype, "td.perop.add.dst")?;
+                    Ok((s0, s1, None, dst))
+                }
+            }
+        }
+    }
 }
 
 /// Execute a verified [`DecodedHwx`] binary directly against `inputs` at `precision`.
@@ -3343,7 +4787,7 @@ pub fn disassemble_decoded(decoded: &DecodedHwx) -> String {
     let h = &decoded.header;
     let _ = writeln!(
         out,
-        "; H14G HWX Disassembly — graph=\"{}\" format=v{} abi=V{} chip=H{} total={} B",
+        "; Open-H14 Clean-Room IR Container (\"H14X\"/\"T41H\") Disassembly — graph=\"{}\" format=v{} abi=V{} chip=H{} total={} B",
         decoded.generic.graph_name,
         h.format_version,
         h.abi_version,
@@ -3441,7 +4885,7 @@ pub fn disassemble_decoded(decoded: &DecodedHwx) -> String {
     for tile in &decoded.tiles {
         let _ = writeln!(
             out,
-            "  tile[{:03}] ops={}..{} tds={}..+{} M={}..+{} N={}..+{} K={}..+{} partial={} peak_sram={} B dma=({}B in, {}B out)",
+            "  tile[{:03}] ops={}..{} tds={}..+{} M={}..+{} N={}..+{} K={}..+{} partial={} bank={:#x} peak_sram={} B dma=({}B in, {}B out)",
             tile.tile_index,
             tile.op_start,
             tile.op_end,
@@ -3454,6 +4898,7 @@ pub fn disassemble_decoded(decoded: &DecodedHwx) -> String {
             tile.k_start,
             tile.k_len,
             tile.accumulate_partial,
+            tile.sram_bank_base_offset,
             tile.peak_sram_bytes,
             tile.dma_in_bytes,
             tile.dma_out_bytes,
@@ -3577,6 +5022,31 @@ fn decode_generic_section(bytes: &[u8]) -> Result<HwxGenericSection, HwxError> {
     if reserved != 0 {
         return Err(HwxError::NonZeroReservedField("generic.reserved"));
     }
+    if tensor_count == 0 || tensor_count > HWX_MAX_TENSORS {
+        return Err(HwxError::BoundsExceeded {
+            context: "generic.tensor_count",
+            value: tensor_count as u64,
+            limit: HWX_MAX_TENSORS as u64,
+        });
+    }
+    if output_count == 0
+        || input_count > HWX_MAX_BINDS
+        || output_count > HWX_MAX_BINDS
+        || input_count.saturating_add(output_count) > HWX_MAX_BINDS
+    {
+        return Err(HwxError::BoundsExceeded {
+            context: "generic.io_count",
+            value: input_count.saturating_add(output_count) as u64,
+            limit: HWX_MAX_BINDS as u64,
+        });
+    }
+    if host_bo_total_bytes > HWX_MAX_TOTAL_HOST_BO_BYTES {
+        return Err(HwxError::BoundsExceeded {
+            context: "generic.host_bo_total_bytes",
+            value: host_bo_total_bytes,
+            limit: HWX_MAX_TOTAL_HOST_BO_BYTES,
+        });
+    }
     if node_count == 0 {
         return Err(HwxError::MalformedPayload {
             section: "Generic",
@@ -3638,8 +5108,16 @@ fn decode_generic_section(bytes: &[u8]) -> Result<HwxGenericSection, HwxError> {
 
     let mut pos = name_start + name_padded;
     let mut tensors = Vec::with_capacity(tensor_count);
+    let mut seen_tensor_ids: BTreeSet<TensorId> = BTreeSet::new();
+    let mut cumulative_host_bo_bytes = 0u64;
     for _ in 0..tensor_count {
         let tensor_id = TensorId(read_u32_le(bytes, pos));
+        if !seen_tensor_ids.insert(tensor_id) {
+            return Err(HwxError::MalformedPayload {
+                section: "Generic",
+                detail: format!("duplicate TensorId({}) in Generic section", tensor_id.0),
+            });
+        }
         let shape = TensorShape::nchw(
             read_u32_le(bytes, pos + 4) as usize,
             read_u32_le(bytes, pos + 8) as usize,
@@ -3652,6 +5130,18 @@ fn decode_generic_section(bytes: &[u8]) -> Result<HwxGenericSection, HwxError> {
                 detail: format!("tensor {} has zero shape {:?}", tensor_id.0, shape.dims()),
             });
         }
+        let numel = shape.numel().ok_or(HwxError::BoundsExceeded {
+            context: "generic.tensor.numel",
+            value: u64::MAX,
+            limit: HWX_MAX_TENSOR_ELEMENTS as u64,
+        })?;
+        if numel > HWX_MAX_TENSOR_ELEMENTS {
+            return Err(HwxError::BoundsExceeded {
+                context: "generic.tensor.numel",
+                value: numel as u64,
+                limit: HWX_MAX_TENSOR_ELEMENTS as u64,
+            });
+        }
         let dtype = DType::from_u8(bytes[pos + 20]).ok_or_else(|| HwxError::MalformedPayload {
             section: "Generic",
             detail: format!("invalid DType {}", bytes[pos + 20]),
@@ -3660,13 +5150,65 @@ fn decode_generic_section(bytes: &[u8]) -> Result<HwxGenericSection, HwxError> {
             section: "Generic",
             detail: format!("invalid MemoryRole {}", bytes[pos + 21]),
         })?;
-        let memory_space =
-            memory_space_from_u8(bytes[pos + 22])?;
+        let memory_space = memory_space_from_u8(bytes[pos + 22])?;
         if bytes[pos + 23] != 0 {
             return Err(HwxError::NonZeroReservedField("generic.tensor.reserved0"));
         }
         let sram_bytes = read_u32_le(bytes, pos + 24);
         let host_bo_bytes = read_u64_le(bytes, pos + 28);
+        let expected_sram = shape
+            .ane_padded_bytes(dtype)
+            .ok_or(HwxError::BoundsExceeded {
+                context: "generic.tensor.sram_bytes",
+                value: u64::MAX,
+                limit: HWX_MAX_TENSOR_HOST_BO_BYTES,
+            })?;
+        if u64::from(sram_bytes) != expected_sram as u64 {
+            return Err(HwxError::MalformedPayload {
+                section: "Generic",
+                detail: format!(
+                    "tensor {} sram_bytes={sram_bytes} != expected {expected_sram}",
+                    tensor_id.0
+                ),
+            });
+        }
+        let expected_host_bo = shape
+            .host_bo_bytes(dtype)
+            .ok_or(HwxError::BoundsExceeded {
+                context: "generic.tensor.host_bo_bytes",
+                value: u64::MAX,
+                limit: HWX_MAX_TENSOR_HOST_BO_BYTES,
+            })? as u64;
+        if host_bo_bytes != expected_host_bo {
+            return Err(HwxError::MalformedPayload {
+                section: "Generic",
+                detail: format!(
+                    "tensor {} host_bo_bytes={host_bo_bytes} != expected {expected_host_bo}",
+                    tensor_id.0
+                ),
+            });
+        }
+        if host_bo_bytes > HWX_MAX_TENSOR_HOST_BO_BYTES {
+            return Err(HwxError::BoundsExceeded {
+                context: "generic.tensor.host_bo_bytes",
+                value: host_bo_bytes,
+                limit: HWX_MAX_TENSOR_HOST_BO_BYTES,
+            });
+        }
+        cumulative_host_bo_bytes = cumulative_host_bo_bytes
+            .checked_add(host_bo_bytes)
+            .ok_or(HwxError::BoundsExceeded {
+                context: "generic.cumulative_host_bo_bytes",
+                value: u64::MAX,
+                limit: HWX_MAX_TOTAL_HOST_BO_BYTES,
+            })?;
+        if cumulative_host_bo_bytes > HWX_MAX_TOTAL_HOST_BO_BYTES {
+            return Err(HwxError::BoundsExceeded {
+                context: "generic.cumulative_host_bo_bytes",
+                value: cumulative_host_bo_bytes,
+                limit: HWX_MAX_TOTAL_HOST_BO_BYTES,
+            });
+        }
         let raw_widx = read_u32_le(bytes, pos + 36);
         let weight_index = (raw_widx != HWX_NO_ID).then_some(raw_widx);
         if read_u32_le(bytes, pos + 40) != 0 || read_u32_le(bytes, pos + 44) != 0 {
@@ -3687,12 +5229,26 @@ fn decode_generic_section(bytes: &[u8]) -> Result<HwxGenericSection, HwxError> {
 
     let mut inputs = Vec::with_capacity(input_count);
     for _ in 0..input_count {
-        inputs.push(TensorId(read_u32_le(bytes, pos)));
+        let tid = TensorId(read_u32_le(bytes, pos));
+        if !seen_tensor_ids.contains(&tid) {
+            return Err(HwxError::MalformedPayload {
+                section: "Generic",
+                detail: format!("graph input TensorId({}) missing from tensor directory", tid.0),
+            });
+        }
+        inputs.push(tid);
         pos += 4;
     }
     let mut outputs = Vec::with_capacity(output_count);
     for _ in 0..output_count {
-        outputs.push(TensorId(read_u32_le(bytes, pos)));
+        let tid = TensorId(read_u32_le(bytes, pos));
+        if !seen_tensor_ids.contains(&tid) {
+            return Err(HwxError::MalformedPayload {
+                section: "Generic",
+                detail: format!("graph output TensorId({}) missing from tensor directory", tid.0),
+            });
+        }
+        outputs.push(tid);
         pos += 4;
     }
     ensure_zero_padding(&bytes[pos..], "generic.trailing_padding")?;
@@ -3742,7 +5298,7 @@ fn encode_procedure_section(tiles: &[HwxTileRecord]) -> Result<Vec<u8>, HwxError
         out.extend_from_slice(&t.dma_out_bytes.to_le_bytes()); // 48
         out.extend_from_slice(&t.first_td_index.to_le_bytes()); // 52
         out.extend_from_slice(&t.td_count.to_le_bytes()); // 56
-        out.extend_from_slice(&0u32.to_le_bytes()); // 60 (reserved = 0)
+        out.extend_from_slice(&t.sram_bank_base_offset.to_le_bytes()); // 60 (PingPong bank base)
     }
     debug_assert_eq!(out.len(), total_len);
     Ok(out)
@@ -3761,10 +5317,11 @@ fn decode_procedure_section(bytes: &[u8]) -> Result<Vec<HwxTileRecord>, HwxError
     if read_u32_le(bytes, 8) != 0 || read_u32_le(bytes, 12) != 0 {
         return Err(HwxError::NonZeroReservedField("procedure.header.reserved"));
     }
-    if tile_count == 0 {
-        return Err(HwxError::MalformedPayload {
-            section: "Procedure",
-            detail: "tile_count must be > 0".to_string(),
+    if tile_count == 0 || tile_count > HWX_MAX_TD_COUNT {
+        return Err(HwxError::BoundsExceeded {
+            context: "procedure.tile_count",
+            value: tile_count as u64,
+            limit: HWX_MAX_TD_COUNT as u64,
         });
     }
     if rec_size != TILE_RECORD_SIZE {
@@ -3807,13 +5364,30 @@ fn decode_procedure_section(bytes: &[u8]) -> Result<Vec<HwxTileRecord>, HwxError
         let dma_out_bytes = read_u32_le(bytes, base + 48);
         let first_td_index = read_u32_le(bytes, base + 52);
         let td_count = read_u32_le(bytes, base + 56);
-        let reserved = read_u32_le(bytes, base + 60);
+        let sram_bank_base_offset = read_u32_le(bytes, base + 60);
 
         if (flags & !1u32) != 0 {
             return Err(HwxError::NonZeroReservedField("procedure.tile.flags"));
         }
-        if reserved != 0 {
-            return Err(HwxError::NonZeroReservedField("procedure.tile.reserved"));
+        if !(sram_bank_base_offset as usize).is_multiple_of(H14_SRAM_ALIGN_BYTES) {
+            return Err(HwxError::AlignmentViolation {
+                context: "procedure.tile.sram_bank_base_offset",
+                value: u64::from(sram_bank_base_offset),
+                align: H14_SRAM_ALIGN_BYTES as u64,
+            });
+        }
+        let phys_end = u64::from(sram_bank_base_offset)
+            .checked_add(u64::from(peak_sram_bytes))
+            .ok_or(HwxError::BoundsExceeded {
+                context: "procedure.tile.phys_end",
+                value: u64::MAX,
+                limit: H14_HARD_SRAM_LIMIT_BYTES as u64,
+            })?;
+        if phys_end > H14_HARD_SRAM_LIMIT_BYTES as u64 {
+            return Err(HwxError::SramLimitExceeded {
+                required_bytes: phys_end,
+                limit_bytes: H14_HARD_SRAM_LIMIT_BYTES as u64,
+            });
         }
         if tile_index as usize != i || op_start >= op_end || m_len == 0 || n_len == 0 || k_len == 0
         {
@@ -3838,6 +5412,7 @@ fn decode_procedure_section(bytes: &[u8]) -> Result<Vec<HwxTileRecord>, HwxError
             dma_out_bytes,
             first_td_index,
             td_count,
+            sram_bank_base_offset,
         });
     }
     Ok(tiles)
@@ -3933,6 +5508,19 @@ fn validate_text_properties(props: &HwxTextProperties) -> Result<(), HwxError> {
         return Err(HwxError::NonZeroReservedField(
             "text_properties.property_flags",
         ));
+    }
+    let strategy_bits = props.property_flags
+        & (PROP_FLAG_STRATEGY_FUSED_W | PROP_FLAG_STRATEGY_FUSED_H | PROP_FLAG_STRATEGY_PER_OP_3D);
+    if strategy_bits.count_ones() > 1
+        || (strategy_bits != 0 && (props.property_flags & PROP_FLAG_IS_TILED) == 0)
+    {
+        return Err(HwxError::MalformedPayload {
+            section: "TextProperties",
+            detail: format!(
+                "invalid strategy bits in property_flags=0x{:x}",
+                props.property_flags
+            ),
+        });
     }
     if props.hard_sram_limit_bytes as usize != H14_HARD_SRAM_LIMIT_BYTES {
         return Err(HwxError::SramLimitExceeded {
@@ -4038,10 +5626,11 @@ fn decode_weights_section(bytes: &[u8]) -> Result<HwxWeightsSection, HwxError> {
     if read_u32_le(bytes, 12) != 0 {
         return Err(HwxError::NonZeroReservedField("weights.header.reserved"));
     }
-    if weight_count == 0 {
-        return Err(HwxError::MalformedPayload {
-            section: "Weights",
-            detail: "weight_count must be > 0".to_string(),
+    if weight_count == 0 || weight_count > HWX_MAX_TENSORS {
+        return Err(HwxError::BoundsExceeded {
+            context: "weights.weight_count",
+            value: weight_count as u64,
+            limit: HWX_MAX_TENSORS as u64,
         });
     }
     if !total_blob_bytes.is_multiple_of(HWX_CMD_ALIGN) {
@@ -4326,6 +5915,13 @@ fn decode_sram_plan_section(bytes: &[u8]) -> Result<HwxSramPlanSection, HwxError
     if read_u32_le(bytes, 12) != 0 {
         return Err(HwxError::NonZeroReservedField("sram_plan.header.reserved"));
     }
+    if alloc_count > HWX_MAX_SRAM_ALLOCS {
+        return Err(HwxError::BoundsExceeded {
+            context: "sram_plan.alloc_count",
+            value: alloc_count as u64,
+            limit: HWX_MAX_SRAM_ALLOCS as u64,
+        });
+    }
     if (peak_sram_bytes as usize) > H14_HARD_SRAM_LIMIT_BYTES
         || (sram_budget_bytes as usize) > H14_HARD_SRAM_LIMIT_BYTES
         || peak_sram_bytes > sram_budget_bytes
@@ -4373,6 +5969,14 @@ fn decode_sram_plan_section(bytes: &[u8]) -> Result<HwxSramPlanSection, HwxError
             return Err(HwxError::NonZeroReservedField("sram_plan.alloc.reserved"));
         }
 
+        if aligned_bytes == 0 || aligned_bytes < raw_bytes {
+            return Err(HwxError::MalformedPayload {
+                section: "SramPlan",
+                detail: format!(
+                    "allocation {buffer_id} has invalid sizes raw_bytes={raw_bytes}, aligned_bytes={aligned_bytes}"
+                ),
+            });
+        }
         if !(sram_offset as usize).is_multiple_of(H14_SRAM_ALIGN_BYTES) {
             return Err(HwxError::AlignmentViolation {
                 context: "sram_plan.sram_offset",
@@ -4421,6 +6025,26 @@ fn decode_sram_plan_section(bytes: &[u8]) -> Result<HwxSramPlanSection, HwxError
             aliased_from: (raw_alias != HWX_NO_ID).then_some(raw_alias),
         });
     }
+
+    // Run independent O(N log N) sweep-line verification with zero heap String allocations.
+    let check_spans: Vec<SramSpanRecord> = allocations
+        .iter()
+        .map(|a| SramSpanRecord {
+            buffer_id: a.buffer_id,
+            sram_offset: a.sram_offset as usize,
+            raw_bytes: a.raw_bytes as usize,
+            aligned_bytes: a.aligned_bytes as usize,
+            start_step: a.start_step as usize,
+            end_step: a.end_step as usize,
+            physical_slot_id: a.physical_slot_id,
+            aliased_from: a.aliased_from,
+        })
+        .collect();
+    verify_sram_span_records(
+        &check_spans,
+        peak_sram_bytes as usize,
+        H14_SRAM_ALIGN_BYTES,
+    )?;
 
     Ok(HwxSramPlanSection {
         peak_sram_bytes,
@@ -5319,5 +6943,411 @@ mod tests {
         assert!(hwx.build_v1_submit_plan(10, 0, &[12]).is_err());
         assert!(hwx.build_v1_submit_plan(10, 11, &[0]).is_err());
         assert!(hwx.build_v1_submit_plan(10, 11, &[1; DRM_ANE_TILE_COUNT]).is_err());
+    }
+
+    #[test]
+    fn per_op_3d_tds_never_alias_layernorm_residual_add_or_ksplit_biased_matmul() {
+        // 1. PerOp3d LayerNorm with gamma & beta (axis=W, H=1 forces PerOp3d).
+        {
+            let mut b = H14GraphBuilder::new("per_op_ln_no_alias");
+            let x = b
+                .input("x", TensorShape::seq_channels(1, 32, 64), DType::Fp16)
+                .unwrap();
+            let gamma = b
+                .weight(
+                    "gamma",
+                    TensorShape::channel_vec(64),
+                    DType::Fp32,
+                    Some(vec![1.0; 64]),
+                )
+                .unwrap();
+            let beta = b
+                .weight(
+                    "beta",
+                    TensorShape::channel_vec(64),
+                    DType::Fp32,
+                    Some(vec![0.1; 64]),
+                )
+                .unwrap();
+            let y = b
+                .layer_norm("ln", x, Some(gamma), Some(beta), TensorAxis::W, 1e-5, false, DType::Fp16)
+                .unwrap();
+            b.mark_output(y).unwrap();
+            let g = b.build().unwrap();
+            let sched = schedule_graph(&g, &SchedulerConfig::with_sram_budget(2048)).unwrap();
+            assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+            let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+            for td in &hwx.decoded().task_descriptors {
+                assert_eq!(td.src0_tensor_id, x.0);
+                assert_eq!(td.src1_tensor_id, gamma.0);
+                assert_eq!(td.src2_tensor_id, beta.0);
+                assert_ne!(td.src0_sram_offset, td.src1_sram_offset);
+                assert_ne!(td.src0_sram_offset, td.src2_sram_offset);
+                assert_ne!(td.src1_sram_offset, td.src2_sram_offset);
+                assert_ne!(td.dst_sram_offset, td.src0_sram_offset);
+                assert_ne!(td.dst_sram_offset, td.src1_sram_offset);
+                assert_ne!(td.dst_sram_offset, td.src2_sram_offset);
+            }
+        }
+
+        // 2. PerOp3d ResidualAdd with same-shape rhs weight (positional bias forces PerOp3d).
+        {
+            let mut b = H14GraphBuilder::new("per_op_add_no_alias");
+            let lhs = b
+                .input("lhs", TensorShape::seq_channels(1, 32, 64), DType::Fp16)
+                .unwrap();
+            let rhs = b
+                .weight(
+                    "rhs",
+                    TensorShape::seq_channels(1, 32, 64),
+                    DType::Fp16,
+                    Some(vec![0.25; 32 * 64]),
+                )
+                .unwrap();
+            let out = b
+                .residual_add("add", lhs, rhs, 1.0, 1.0, false, DType::Fp16)
+                .unwrap();
+            b.mark_output(out).unwrap();
+            let g = b.build().unwrap();
+            let sched = schedule_graph(&g, &SchedulerConfig::with_sram_budget(2048)).unwrap();
+            assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+            let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+            for td in &hwx.decoded().task_descriptors {
+                assert_eq!(td.src0_tensor_id, lhs.0);
+                assert_eq!(td.src1_tensor_id, rhs.0);
+                assert_ne!(td.src0_sram_offset, td.src1_sram_offset);
+                assert_ne!(td.dst_sram_offset, td.src0_sram_offset);
+                assert_ne!(td.dst_sram_offset, td.src1_sram_offset);
+            }
+        }
+
+        // 3. PerOp3d K-split biased MatMul: bias ONLY on final K-tile, distinct from weight.
+        {
+            let mut b = H14GraphBuilder::new("per_op_ksplit_mm_bias");
+            let a = b
+                .input("a", TensorShape::matrix2d(4, 100), DType::Fp16)
+                .unwrap();
+            let w = b
+                .weight(
+                    "w",
+                    TensorShape::matrix2d(64, 100),
+                    DType::Fp16,
+                    Some(deterministic_weights_f32(0x42, 64 * 100, 0.1)),
+                )
+                .unwrap();
+            let bias = b
+                .weight(
+                    "bias",
+                    TensorShape::channel_vec(64),
+                    DType::Fp32,
+                    Some(vec![0.5; 64]),
+                )
+                .unwrap();
+            let y = b
+                .matmul("mm", a, w, Some(bias), true, 1.0, DType::Fp16)
+                .unwrap();
+            b.mark_output(y).unwrap();
+            let g = b.build().unwrap();
+
+            let sched = schedule_graph(&g, &SchedulerConfig::with_sram_budget(6144)).unwrap();
+            assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+            assert!(sched.tiles.iter().any(|t| t.accumulate_partial));
+            let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+            let decoded = decode_hwx(hwx.as_bytes()).unwrap();
+
+            let mut saw_non_last_k = false;
+            let mut saw_last_k = false;
+            for td in &decoded.task_descriptors {
+                let is_last_k = td.tile_k_start + td.tile_k_len == 100;
+                let has_bias_flag = (td.subop_flags & (1 << 3)) != 0;
+                if is_last_k {
+                    saw_last_k = true;
+                    assert!(has_bias_flag);
+                    assert_eq!(td.src2_tensor_id, bias.0);
+                    assert_ne!(td.src2_sram_offset, td.src1_sram_offset);
+                    assert_ne!(td.src2_sram_offset, td.src0_sram_offset);
+                    assert_ne!(td.src2_sram_offset, td.dst_sram_offset);
+                } else {
+                    saw_non_last_k = true;
+                    assert!(!has_bias_flag);
+                    assert_eq!(td.src2_tensor_id, HWX_NO_ID);
+                    assert_eq!(td.src2_sram_offset, 0);
+                }
+            }
+            assert!(saw_non_last_k && saw_last_k);
+
+            // Reconstructing the graph from K-split biased TDs must recover `bias == Some(bias)`.
+            let recon = decoded.reconstruct_graph().expect("reconstruct k-split biased matmul");
+            match &recon.nodes[0].op {
+                H14Op::MatMulConv1x1(m) => assert_eq!(m.bias, Some(bias)),
+                other => panic!("expected MatMulConv1x1, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn td_validate_rejects_dst_span_overflow_zero_weight_scale_and_bad_causal_axis() {
+        // 1. TD writing 4 KiB tensor ([1, 64, 1, 32] FP16) at 32 MiB - 64 must fail validate().
+        let mut oob_td = sample_td(
+            0,
+            OpOpcode::MatMulConv1x1,
+            0x01 | (1 << 2),
+            1,
+            HWX_NO_ID,
+            [1.0f32.to_bits(), 0],
+            true,
+        );
+        oob_td.dst_sram_offset = (H14_HARD_SRAM_LIMIT_BYTES - 64) as u32;
+        assert!(matches!(
+            oob_td.validate(),
+            Err(HwxError::SramLimitExceeded { .. })
+        ));
+
+        // 2. MatMulConv1x1 with weight_scale == 0.0 must fail validate().
+        let zero_scale = sample_td(
+            0,
+            OpOpcode::MatMulConv1x1,
+            0x01,
+            1,
+            HWX_NO_ID,
+            [0.0f32.to_bits(), 0],
+            true,
+        );
+        assert!(matches!(
+            zero_scale.validate(),
+            Err(HwxError::InvalidTaskDescriptor { .. })
+        ));
+
+        // 3. Softmax with causal_mask && axis != W must fail validate().
+        let bad_causal = sample_td(
+            0,
+            OpOpcode::Softmax,
+            (TensorAxis::C as u8) | (1 << 2),
+            HWX_NO_ID,
+            HWX_NO_ID,
+            [1.0f32.to_bits(), 0],
+            true,
+        );
+        assert!(matches!(
+            bad_causal.validate(),
+            Err(HwxError::InvalidTaskDescriptor { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_sram_plan_rejects_pairwise_overlap_and_zero_aligned_bytes() {
+        let (_graph, _sched, hwx) = build_five_op_hwx();
+        let mut bad_overlap = hwx.decoded().clone();
+        assert!(bad_overlap.sram_plan.allocations.len() >= 2);
+        // Force allocation 0 and 1 to both occupy offset 0 during the exact same step interval.
+        bad_overlap.sram_plan.allocations[0].sram_offset = 0;
+        let a0 = bad_overlap.sram_plan.allocations[0];
+        let a1 = &mut bad_overlap.sram_plan.allocations[1];
+        a1.sram_offset = 0;
+        a1.start_step = a0.start_step;
+        a1.end_step = a0.end_step;
+        a1.physical_slot_id = a0.physical_slot_id.wrapping_add(55);
+        a1.aliased_from = None;
+        let bytes = encode_decoded_hwx(&bad_overlap).expect("raw encode tampered plan");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::InvalidSchedule(ScheduleError::OverlapDetected { .. }))
+        ));
+
+        let mut zero_aligned = hwx.decoded().clone();
+        zero_aligned.sram_plan.allocations[0].raw_bytes = 0;
+        zero_aligned.sram_plan.allocations[0].aligned_bytes = 0;
+        let zbytes = encode_decoded_hwx(&zero_aligned).expect("raw encode zero aligned plan");
+        assert!(matches!(
+            decode_hwx(&zbytes),
+            Err(HwxError::MalformedPayload {
+                section: "SramPlan",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn pingpong_odd_tile_tds_carry_bank1_physical_sram_offsets() {
+        let graph = build_stencil_ane_five_op_block(
+            512,
+            64,
+            128,
+            ActivationKind::Silu,
+            ActivationApprox::PolyTanh,
+        )
+        .unwrap();
+        let mut cfg = SchedulerConfig::with_sram_budget(128 * 1024);
+        cfg.double_buffer_pingpong = true;
+        let sched = schedule_graph(&graph, &cfg).unwrap();
+        let hwx = compile_and_emit(&graph, &sched, &EmitConfig::m2_h14_default()).unwrap();
+        let decoded = hwx.decoded();
+        let bank1 = cfg.per_tile_sram_budget() as u32;
+        assert!(decoded.tiles.len() >= 2);
+        assert_eq!(decoded.tiles[0].sram_bank_base_offset, 0);
+        assert_eq!(decoded.tiles[1].sram_bank_base_offset, bank1);
+
+        let tile0_td = &decoded.task_descriptors[decoded.tiles[0].first_td_index as usize];
+        let tile1_td = &decoded.task_descriptors[decoded.tiles[1].first_td_index as usize];
+        assert!(tile0_td.src0_sram_offset < bank1);
+        assert!(tile1_td.src0_sram_offset >= bank1);
+        assert!(tile1_td.dst_sram_offset >= bank1);
+    }
+
+    #[test]
+    fn self_operand_per_op_3d_hwx_emits_distinct_src0_src1_and_decode_hwx_rejects_tampering() {
+        // 1. Self-operand X @ X^T under 8 KiB budget (PerOp3d) emits distinct src0/src1 SRAM offsets.
+        let mut b = H14GraphBuilder::new("self_matmul_hwx");
+        let x = b
+            .input("x", TensorShape::matrix2d(64, 64), DType::Fp16)
+            .unwrap();
+        let y = b.matmul("x_xt", x, x, None, true, 1.0, DType::Fp16).unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+        let sched = schedule_graph(&g, &SchedulerConfig::with_sram_budget(8192)).unwrap();
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+        let decoded = decode_hwx(hwx.as_bytes()).unwrap();
+        for td in &decoded.task_descriptors {
+            assert_eq!(td.src0_tensor_id, x.0);
+            assert_eq!(td.src1_tensor_id, x.0);
+            assert_ne!(
+                td.src0_sram_offset, td.src1_sram_offset,
+                "PerOp3d self-operand X @ X^T must never alias src0 onto src1"
+            );
+            assert_ne!(td.dst_sram_offset, td.src0_sram_offset);
+            assert_ne!(td.dst_sram_offset, td.src1_sram_offset);
+        }
+
+        // 2. CRC-signed intra-TD SRAM aliasing tampering MUST be rejected by decode_hwx.
+        let mut alias_src0_src1 = decoded.clone();
+        alias_src0_src1.task_descriptors[0].src1_sram_offset =
+            alias_src0_src1.task_descriptors[0].src0_sram_offset;
+        let bytes = encode_decoded_hwx(&alias_src0_src1).expect("re-sign aliased src0/src1");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::InvalidTaskDescriptor { td_index: 0, .. })
+        ));
+
+        let mut alias_dst_src0 = decoded.clone();
+        alias_dst_src0.task_descriptors[0].dst_sram_offset =
+            alias_dst_src0.task_descriptors[0].src0_sram_offset;
+        let bytes = encode_decoded_hwx(&alias_dst_src0).expect("re-sign aliased dst/src0");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::InvalidTaskDescriptor { td_index: 0, .. })
+        ));
+
+        let mut alias_scratch = decoded.clone();
+        alias_scratch.task_descriptors[0].scratch_sram_offset =
+            alias_scratch.task_descriptors[0].dst_sram_offset;
+        let bytes = encode_decoded_hwx(&alias_scratch).expect("re-sign aliased scratch");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::InvalidTaskDescriptor { td_index: 0, .. })
+        ));
+
+        // 3. CRC-signed TD exceeding sram_budget_bytes (while still < 32 MiB) MUST be rejected.
+        let mut over_budget = decoded.clone();
+        over_budget.task_descriptors[0].dst_sram_offset = 16 * 1024;
+        let bytes = encode_decoded_hwx(&over_budget).expect("re-sign over-budget TD");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::SramLimitExceeded { .. })
+        ));
+
+        // 4. CRC-signed TD with out-of-range tile_k_start + tile_k_len > dims.k MUST be rejected.
+        let mut oob_k = decoded.clone();
+        oob_k.tiles[0].k_len = 128;
+        oob_k.task_descriptors[0].tile_k_len = 128;
+        let bytes = encode_decoded_hwx(&oob_k).expect("re-sign OOB tile_k TD");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::InvalidTaskDescriptor { td_index: 0, .. })
+        ));
+
+        // 5. CRC-signed duplicate TensorId in Generic section MUST be rejected.
+        let mut dup_tid = decoded.clone();
+        let dup = dup_tid.generic.tensors[0];
+        dup_tid.generic.tensors.push(dup);
+        let bytes = encode_decoded_hwx(&dup_tid).expect("re-sign duplicate tensor_id");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::MalformedPayload {
+                section: "Generic",
+                ..
+            })
+        ));
+
+        // 6. Untrusted <1 KiB OOM bomb with huge tensor shape (1,1,1,0x7FFF_FFFF) MUST be rejected.
+        let mut oom_bomb = decoded;
+        oom_bomb.generic.tensors[0].shape = TensorShape::nchw(1, 1, 1, 0x7fff_ffff);
+        let bytes = encode_decoded_hwx(&oom_bomb).expect("re-sign OOM bomb");
+        assert!(matches!(
+            decode_hwx(&bytes),
+            Err(HwxError::BoundsExceeded {
+                context: "generic.tensor.numel",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn min_operand_sram_spans_handles_fused_spatial_conv1x1_and_blocks_overflow_to_64b_bypass() {
+        // 1. Valid Conv1x1 on [1, 1, 2, 3_145_728] FP16 tiled via FusedSpatial(W) (tm = 1_572_864)
+        //    in Bank 1 (dst at 22 MiB, 6 MiB span -> 28 MiB <= 32 MiB) MUST pass td.validate().
+        let mut fused_conv = sample_td(
+            0,
+            OpOpcode::MatMulConv1x1,
+            0x00, // Conv1x1
+            1,
+            HWX_NO_ID,
+            [1.0f32.to_bits(), 0],
+            true,
+        );
+        fused_conv.dim_n = 1;
+        fused_conv.dim_c = 1;
+        fused_conv.dim_h = 2;
+        fused_conv.dim_w = 3_145_728;
+        fused_conv.aux_k_or_stride = 1;
+        fused_conv.tile_m_start = 1_572_864;
+        fused_conv.tile_m_len = 1_572_864;
+        fused_conv.tile_n_len = 1;
+        fused_conv.tile_k_len = 1;
+        fused_conv.src0_sram_offset = 16 * 1024 * 1024;
+        fused_conv.src1_sram_offset = 28 * 1024 * 1024;
+        fused_conv.dst_sram_offset = 22 * 1024 * 1024;
+        fused_conv.scratch_sram_offset = 0;
+        fused_conv.scratch_sram_bytes = 0;
+        assert_eq!(fused_conv.validate(), Ok(()));
+
+        // 2. Crafted overflow-to-64B attack TD: src0_full overflows usize while src0_tile = 40 MB
+        //    at src0_sram_offset = 32 MiB - 64 MUST be rejected by td.validate().
+        let mut overflow_td = sample_td(
+            0,
+            OpOpcode::MatMulConv1x1,
+            0x00, // Conv1x1
+            1,
+            HWX_NO_ID,
+            [1.0f32.to_bits(), 0],
+            true,
+        );
+        overflow_td.dim_n = 1;
+        overflow_td.dim_c = 1;
+        overflow_td.dim_h = 65_536;
+        overflow_td.dim_w = 65_536;
+        overflow_td.aux_k_or_stride = u32::MAX;
+        overflow_td.tile_m_len = 1;
+        overflow_td.tile_n_len = 1;
+        overflow_td.tile_k_len = 20_000_000;
+        overflow_td.src0_sram_offset = (H14_HARD_SRAM_LIMIT_BYTES - 64) as u32;
+        overflow_td.src1_sram_offset = 0;
+        overflow_td.dst_sram_offset = 0;
+        overflow_td.scratch_sram_offset = 0;
+        overflow_td.scratch_sram_bytes = 0;
+        assert!(
+            overflow_td.validate().is_err(),
+            "overflowing src0_full must never fall back to 64 B and bypass 32 MiB limit"
+        );
     }
 }

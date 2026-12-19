@@ -2,6 +2,7 @@
 
 **Host verified:** Apple Silicon M2 MacBook Air (`J415` / `T8112` / H14G), `linux-aurora 7.3.0-11-1-ARCH`, `16 KiB` host pages, E-cores `[0, 1, 2, 3]` / P-cores `[4, 5, 6, 7]`  
 **Safety posture:** `SAFE_OFFLINE_SIM` — `ane_t6021` strictly blacklisted (`/etc/modprobe.d/99-m2-unused-drivers.conf:3: blacklist ane_t6021`), `loaded=false`, `dev_accel=[]`, `0 B` wired ANE RAM, `0 B` Apple AGX / Honeykrisp GPU VRAM (`0.0% gpu_mem_limit_pct`).  
+**Format boundary:** `hwx_emit` emits `open-h14-cc`'s open clean-room `"H14X"` / `"T41H"` IR & Task-Descriptor container paired with live-verified `ane_t6021` `DRM_ANE_ABI_V2` UAPI layouts; it is **not** Apple's proprietary Mach-O (`MH_MAGIC_64`) HWX firmware format (`h14_ane_fw_bia_j4xx.macho`), and live DRM backends reject synthetic `"H14X"` containers by default unless targeting a simulator shim.  
 **Remote build & SMT verification host:** `oracle-nl` (`aarch64`, `rustc 1.100.1`, `Z3 5.5.0`, `CARGO_BUILD_JOBS=2`)  
 **Installed CLI:** `~/.local/bin/h14-cc` (`831 KiB` stripped LTO ARM64 binary, zero external crate dependencies, `#![forbid(unsafe_code)]`)
 
@@ -12,7 +13,7 @@
 | Check | Command | Result |
 |---|---|---|
 | Lint (zero warnings) | `CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (`0` warnings, `2.45 s`) |
-| Unit & integration tests | `CARGO_BUILD_JOBS=2 cargo test --workspace --all-targets` | **PASS** (`65/65`: `3` `ane-abi` + `56` `ane-bridge` lib + `1` `ane-probe` + `5` `stencil_ane_kill_gate`) |
+| Unit & integration tests | `OPEN_H14_REQUIRE_Z3=1 CARGO_BUILD_JOBS=2 cargo test --workspace --all-targets` | **`92` tests** (`3` `ane-abi` + `83` `ane-bridge` lib + `1` `ane-probe` + `5` `stencil_ane_kill_gate`; includes live Z3 `QF_BV` soundness suite) |
 | Release binary | `CARGO_BUILD_JOBS=2 cargo build --release --bin h14-cc` | **PASS** (`831 KiB`, `17.60 s`) |
 | Local M2 `h14-cc status` | `~/.local/bin/h14-cc status` | **VERIFIED OFFLINE** (`apple,t8112-ane`, `dma_coherent=false`, `ane_t6021` unloaded) |
 
@@ -64,19 +65,22 @@ Source: `crates/ane-bridge/src/audio_dsp.rs` — compiled end-to-end via `h14_ir
 
 ---
 
-## 4. Live Z3 5.5.0 Formal `QF_BV` SRAM Safety Proofs (`crates/ane-bridge/src/smt_export.rs`)
+## 4. Formal `QF_BV` SRAM Safety Proofs (`crates/ane-bridge/src/smt_export.rs`)
 
-Generated via `h14-cc emit-smt /tmp/h14-smt-proofs` and verified live on `oracle-nl` with `/home/ubuntu/work/tools/bin/z3` (`Z3 version 5.5.0 - 64 bit - build hashcode a73b5d76aeb833b3e5a7cc4be0d5d4a300994b6c`):
+Generated via `h14-cc emit-smt /tmp/h14-smt-proofs` (8 standalone `.smt2` files matching `README.md`) and verified with Z3 (`>= 4.8` / `5.5.0` on `oracle-nl` via `OPEN_H14_REQUIRE_Z3=1 cargo test --workspace --all-targets`):
 
-Refutation encoding over 64-bit bit-vectors (`(_ BitVec 64)` address `addr`, `(_ BitVec 32)` topological `step`): `unsat` mathematically proves zero `[0, 32 MiB)` out-of-bounds accesses, zero 64-bit address wraparound, zero `64 B` alignment violations, `0 B` AGX GPU VRAM, and zero illegal live-buffer overlaps across every scheduled tile and HWX Task Descriptor.
+Refutation encoding over 64-bit bit-vectors (`(_ BitVec 64)` address `addr`, `(_ BitVec 32)` topological `step`): `unsat` mathematically proves zero `[0, 32 MiB)` out-of-bounds accesses, zero 64-bit address wraparound, zero `64 B` alignment violations, `0 B` AGX GPU VRAM, exact `schedule.allocations` / HWX Section 7 `SramPlan` safety, K-split accumulator & PingPong cross-bank invariance, and zero illegal live-buffer or Task Descriptor operand overlaps (including self-operand `PerOp3d` ops such as `X @ X^T`).
 
-| Obligation File | Tiles | Allocs | Pairs | TDs | Size (B) | Expected | Live Z3 5.5.0 Verdict | Z3 Solve Time | Counterexample Witness |
-|---|---:|---:|---:|---:|---:|---|---|---:|---|
-| `audio_dsp_sram_safety.smt2` | 1 | 21 | 210 | 8 | 56,684 | `unsat` | **`unsat`** | `0.01 s` (total `0.02 s`) | None (PROVEN SAFE) |
-| `stencil_5op_sram_safety.smt2` | 1 | 17 | 136 | 6 | 38,645 | `unsat` | **`unsat`** | `0.01 s` (total `0.02 s`) | None (PROVEN SAFE) |
-| `tiled_mnk_sram_safety.smt2` | 2 | 8 | 12 | 2 | 7,806 | `unsat` | **`unsat`** | `0.01 s` (total `0.01 s`) | None (PROVEN SAFE) |
-| `negative_overlap_witness.smt2` | 1 | 21 | 210 | 0 | 53,468 | `sat` | **`sat`** | `0.01 s` (total `0.02 s`) | `step=#x00000000`, `addr=#x0000000000007000` |
-| `negative_oob_32mib_witness.smt2` | 1 | 21 | 210 | 0 | 53,472 | `sat` | **`sat`** | `0.01 s` (total `0.01 s`) | `step=#x00000000`, `addr=#x0000000000000000` |
+| Obligation File | Tiles | Tile Allocs | TDs | Expected Z3 Verdict | Scope / Counterexample Witness |
+|---|---:|---:|---:|---|---|
+| `audio_dsp_sram_safety.smt2` | 1 | 21 | 8 | **`unsat`** | Soz 16 kHz / 20 ms 8-op pipeline + HWX TDs & Section 7 `SramPlan` (PROVEN SAFE) |
+| `stencil_5op_sram_safety.smt2` | 1 | 17 | 6 | **`unsat`** | 5-op StencilANE block + HWX TDs & Section 7 `SramPlan` (PROVEN SAFE) |
+| `tiled_mnk_sram_safety.smt2` | 2 | 8 | 2 | **`unsat`** | Multi-tile `32x64 @ 64x64` MatMul under `16 KiB` SRAM cap + HWX TDs (PROVEN SAFE) |
+| `pingpong_double_buf_sram_safety.smt2` | 2 | 8 | 2 | **`unsat`** | Double-buffered Bank 0 / Bank 1 PingPong (`32 KiB` = `2x 16 KiB`) cross-bank disjointness + HWX TDs (PROVEN SAFE) |
+| `negative_overlap_witness.smt2` | 1 | 21 | 0 | **`sat`** | Mutated live-buffer SRAM overlap witness (`(get-value (step addr))`) |
+| `negative_oob_32mib_witness.smt2` | 1 | 21 | 0 | **`sat`** | Mutated `> 32 MiB` out-of-bounds SRAM span witness (`(get-value (step addr))`) |
+| `negative_inverted_lifetime_witness.smt2` | 1 | 21 | 0 | **`sat`** | Mutated inverted lifetime (`start_step > end_step`) non-vacuity witness (`(get-value (step addr))`) |
+| `negative_td_dst_oob_32mib_witness.smt2` | 1 | 21 | 8 | **`sat`** | Mutated TD `dst_sram_offset = 0x01ffffc0` (`32 MiB - 64 B`) span overflow witness (`(get-value (step addr))`) |
 
 ---
 

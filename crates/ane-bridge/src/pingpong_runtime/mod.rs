@@ -29,8 +29,8 @@ mod tests;
 pub use backend::{
     Backend, BackendError, BufferHandle, BufferSpec, EIO, EINVAL, ENODEV, ETIMEDOUT, ExecOutcome,
     ExecProbeHook, ExecRequest, FaultStep, LiveDrmBackend, LoopbackBackend, LoopbackConfig,
-    LoopbackExecContext, LoopbackExecTrace, LoopbackKernel, LoopbackMode, ProgramHandle,
-    ProgramImage,
+    LoopbackExecContext, LoopbackExecTrace, LoopbackKernel, LoopbackMode, ProgramFormat,
+    ProgramHandle, ProgramImage,
 };
 pub use handoff::{
     BufferKind, CpuSyncBracket, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE,

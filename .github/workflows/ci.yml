@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Z3 and C toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc z3
+
+      - name: Clippy (zero warnings across all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit, integration & live Z3 SMT tests
+        env:
+          OPEN_H14_REQUIRE_Z3: "1"
+        run: cargo test --workspace --all-targets
+
+      - name: C11 Linux UAPI ABI layout parity check
+        run: |
+          gcc -Wall -Wextra -Werror crates/ane-abi/tests/ane_layout.c -o /tmp/ane_layout
+          /tmp/ane_layout
+
+      - name: Verify full QF_BV SMT-LIB2 suite with Z3
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/h14-smt-ci
+          cargo run --bin h14-cc -- emit-smt /tmp/h14-smt-ci
+          for f in /tmp/h14-smt-ci/*.smt2; do
+            base="$(basename "$f")"
+            verdict="$(z3 "$f" | head -n 1 | tr -d '\r')"
+            if [[ "$base" == negative_* ]]; then
+              expected="sat"
+            else
+              expected="unsat"
+            fi
+            echo "${base}: expected=${expected} actual=${verdict}"
+            if [[ "$verdict" != "$expected" ]]; then
+              echo "SMT VERDICT MISMATCH for ${base}" >&2
+              exit 1
+            fi
+          done

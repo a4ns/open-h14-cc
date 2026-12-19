@@ -20,7 +20,7 @@
 //!    to stay `<= sram_budget_bytes <= 32 MiB`.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ane_abi::{
     AbiValidationError, DRM_ANE_MAX_BINDS, DrmAneExecIo, DrmAneGenericBind,
@@ -30,7 +30,7 @@ use ane_abi::{
 
 use crate::h14_ir::{
     DType, H14Graph, H14Op, H14_PEAK_FP16_TFLOPS, H14_SRAM_ALIGN_BYTES, IrError, MatMulForm,
-    MemoryRole, MemorySpace, NodeId, TensorAxis, TensorId, TensorShape, align_up,
+    MemoryRole, MemorySpace, NodeId, OpOpcode, TensorAxis, TensorId, TensorShape, align_up,
     checked_align_up,
 };
 
@@ -117,11 +117,17 @@ impl SchedulerConfig {
         cfg
     }
 
-    /// Effective per-tile SRAM ceiling (halved when `double_buffer_pingpong` is enabled).
+    /// Effective per-tile SRAM ceiling (halved and aligned down to `sram_align_bytes`
+    /// when `double_buffer_pingpong` is enabled).
     #[must_use]
     pub const fn per_tile_sram_budget(&self) -> usize {
         if self.double_buffer_pingpong {
-            self.sram_budget_bytes / 2
+            let half = self.sram_budget_bytes / 2;
+            if self.sram_align_bytes > 0 && self.sram_align_bytes.is_power_of_two() {
+                half & !(self.sram_align_bytes - 1)
+            } else {
+                half
+            }
         } else {
             self.sram_budget_bytes
         }
@@ -367,14 +373,160 @@ pub struct ScheduledTile {
     pub k_range: TileRange,
     /// `true` iff this tile accumulates into a partial FP32 output from an earlier `K` tile.
     pub accumulate_partial: bool,
+    /// Physical SRAM bank base offset in bytes (`0` for single-bank or bank-0 tiles;
+    /// `per_tile_sram_budget()` for bank-1 tiles when `double_buffer_pingpong && tiles.len() >= 2`).
+    pub sram_bank_base_offset: usize,
     /// Peak concurrent H14G SRAM usage during this tile (`<= per_tile_sram_budget`).
     pub peak_sram_bytes: usize,
     /// Host BO -> SRAM DMA input bytes for this tile.
     pub dma_in_bytes: usize,
     /// SRAM -> Host BO DMA output bytes for this tile.
     pub dma_out_bytes: usize,
-    /// Complete non-overlapping static SRAM map for this tile.
+    /// Complete non-overlapping static SRAM map for this tile (bank-relative offsets).
     pub sram_allocations: Vec<SramAllocation>,
+}
+
+/// Logical operand slot of an H14 operator / Task Descriptor.
+///
+/// Disambiguates `PerOp3d` self-operand tiles (e.g., `X @ X^T`, `bias == weight`,
+/// `gamma == input`) where distinct static SRAM tile buffers share the same [`TensorId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperandSlot {
+    /// Primary input (`input` / `lhs`).
+    Src0,
+    /// Secondary input (`weight` / `gamma` / `rhs`).
+    Src1,
+    /// Tertiary input (`bias` / `beta`).
+    Src2,
+    /// Output tensor (`output`).
+    Dst,
+}
+
+/// Lightweight `Copy` view of a static SRAM allocation for zero-allocation `O(N log N)` verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SramSpanRecord {
+    pub buffer_id: u32,
+    pub sram_offset: usize,
+    pub raw_bytes: usize,
+    pub aligned_bytes: usize,
+    pub start_step: usize,
+    pub end_step: usize,
+    pub physical_slot_id: u32,
+    pub aliased_from: Option<u32>,
+}
+
+impl ScheduledTile {
+    /// Translate a tile-local SRAM offset into its physical H14G SRAM byte address.
+    #[must_use]
+    pub const fn physical_sram_offset(&self, local_offset: usize) -> Option<usize> {
+        self.sram_bank_base_offset.checked_add(local_offset)
+    }
+
+    /// Resolve the exact static SRAM allocation for `(opcode, slot, tensor_id)` inside this tile.
+    ///
+    /// Under [`TileStrategy::PerOp3d`], operands are disambiguated by their deterministic per-op
+    /// buffer slot and [`BufferKind`] rather than `tensor_id` alone, preventing self-operand ops
+    /// such as `X @ X^T` or `bias == input/weight` from aliasing distinct tile buffers.
+    #[must_use]
+    pub fn allocation_for_operand(
+        &self,
+        strategy: TileStrategy,
+        opcode: OpOpcode,
+        slot: OperandSlot,
+        tensor_id: TensorId,
+    ) -> Option<&SramAllocation> {
+        if strategy != TileStrategy::PerOp3d {
+            return self
+                .sram_allocations
+                .iter()
+                .find(|a| a.tensor_id == Some(tensor_id));
+        }
+
+        match opcode {
+            OpOpcode::MatMulConv1x1 | OpOpcode::DepthwiseConv1d => {
+                let (expected_id, expected_kind) = match slot {
+                    OperandSlot::Src0 => (0u32, BufferKind::GraphInput),
+                    OperandSlot::Src1 => (1u32, BufferKind::Weight),
+                    OperandSlot::Dst => (2u32, BufferKind::GraphOutput),
+                    OperandSlot::Src2 => (3u32, BufferKind::Weight),
+                };
+                self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == expected_id
+                        && a.kind == expected_kind
+                        && a.tensor_id == Some(tensor_id)
+                })
+            }
+            OpOpcode::LayerNorm => match slot {
+                OperandSlot::Src0 => self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == 0
+                        && a.kind == BufferKind::GraphInput
+                        && a.tensor_id == Some(tensor_id)
+                }),
+                OperandSlot::Dst => self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == 1
+                        && a.kind == BufferKind::GraphOutput
+                        && a.tensor_id == Some(tensor_id)
+                }),
+                OperandSlot::Src1 => self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == 2
+                        && a.kind == BufferKind::Weight
+                        && a.tensor_id == Some(tensor_id)
+                }),
+                OperandSlot::Src2 => self
+                    .sram_allocations
+                    .iter()
+                    .find(|a| {
+                        a.buffer_id == 3
+                            && a.kind == BufferKind::Weight
+                            && a.tensor_id == Some(tensor_id)
+                    })
+                    .or_else(|| {
+                        self.sram_allocations.iter().find(|a| {
+                            a.buffer_id == 2
+                                && a.kind == BufferKind::Weight
+                                && a.tensor_id == Some(tensor_id)
+                        })
+                    }),
+            },
+            OpOpcode::Softmax | OpOpcode::Activation => match slot {
+                OperandSlot::Src0 => self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == 0
+                        && a.kind == BufferKind::GraphInput
+                        && a.tensor_id == Some(tensor_id)
+                }),
+                OperandSlot::Dst => self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == 1
+                        && a.kind == BufferKind::GraphOutput
+                        && a.tensor_id == Some(tensor_id)
+                }),
+                OperandSlot::Src1 | OperandSlot::Src2 => None,
+            },
+            OpOpcode::ResidualAdd => match slot {
+                OperandSlot::Src0 => self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == 0
+                        && a.kind == BufferKind::GraphInput
+                        && a.tensor_id == Some(tensor_id)
+                }),
+                OperandSlot::Dst => self.sram_allocations.iter().find(|a| {
+                    a.buffer_id == 1
+                        && a.kind == BufferKind::GraphOutput
+                        && a.tensor_id == Some(tensor_id)
+                }),
+                OperandSlot::Src1 => self
+                    .sram_allocations
+                    .iter()
+                    .find(|a| a.buffer_id == 2 && a.tensor_id == Some(tensor_id))
+                    .or_else(|| {
+                        self.sram_allocations.iter().find(|a| {
+                            a.buffer_id == 0
+                                && a.kind == BufferKind::GraphInput
+                                && a.tensor_id == Some(tensor_id)
+                        })
+                    }),
+                OperandSlot::Src2 => None,
+            },
+        }
+    }
 }
 
 /// Zero-copy `16 KiB`-aligned host DMA buffer binding (`DRM_IOCTL_ANE_BO_INIT`, `0%` GPU GEM).
@@ -519,9 +671,34 @@ impl TileSchedule {
             });
         }
 
-        // Verify every tile's static SRAM layout for alignment, cap, and pairwise non-overlap.
+        if self.tiles.is_empty() {
+            return Err(ScheduleError::InvalidConfig(
+                "TileSchedule must contain at least one tile".to_string(),
+            ));
+        }
+
+        // Verify top-level static SRAM plan (`self.allocations`, serialized to HWX Section 7).
         let per_tile_cap = self.config.per_tile_sram_budget();
+        verify_sram_allocations(
+            &self.allocations,
+            self.report.peak_sram_bytes.min(per_tile_cap),
+            self.config.sram_align_bytes,
+        )?;
+
+        // Verify every tile's static SRAM layout for alignment, bank bounds, cap, and pairwise non-overlap.
+        let mut max_tile_peak = 0usize;
+        let mut max_phys_end = 0usize;
         for tile in &self.tiles {
+            if !tile
+                .sram_bank_base_offset
+                .is_multiple_of(self.config.sram_align_bytes)
+            {
+                return Err(ScheduleError::AlignmentViolation {
+                    buffer_id: tile.tile_index as u32,
+                    value: tile.sram_bank_base_offset,
+                    align: self.config.sram_align_bytes,
+                });
+            }
             if tile.peak_sram_bytes > per_tile_cap
                 || tile.peak_sram_bytes > H14_HARD_SRAM_LIMIT_BYTES
             {
@@ -531,11 +708,123 @@ impl TileSchedule {
                     hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
                 });
             }
+            let phys_end = tile
+                .sram_bank_base_offset
+                .checked_add(tile.peak_sram_bytes)
+                .ok_or(ScheduleError::SizeOverflow("tile physical SRAM end"))?;
+            if phys_end > self.config.sram_budget_bytes || phys_end > H14_HARD_SRAM_LIMIT_BYTES {
+                return Err(ScheduleError::SramBudgetExceeded {
+                    required_bytes: phys_end,
+                    budget_bytes: self.config.sram_budget_bytes,
+                    hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+                });
+            }
+            if self.config.double_buffer_pingpong && self.tiles.len() >= 2 {
+                if tile.sram_bank_base_offset != 0 && tile.sram_bank_base_offset != per_tile_cap {
+                    return Err(ScheduleError::InvalidConfig(format!(
+                        "tile {} has invalid PingPong bank base {:#x} (expected 0 or {:#x})",
+                        tile.tile_index, tile.sram_bank_base_offset, per_tile_cap
+                    )));
+                }
+            } else if tile.sram_bank_base_offset != 0 {
+                return Err(ScheduleError::InvalidConfig(format!(
+                    "tile {} has non-zero bank base {:#x} without dual-bank PingPong",
+                    tile.tile_index, tile.sram_bank_base_offset
+                )));
+            }
             verify_sram_allocations(
                 &tile.sram_allocations,
                 tile.peak_sram_bytes,
                 self.config.sram_align_bytes,
             )?;
+            if tile.peak_sram_bytes > max_tile_peak {
+                max_tile_peak = tile.peak_sram_bytes;
+            }
+            if phys_end > max_phys_end {
+                max_phys_end = phys_end;
+            }
+        }
+
+        let min_concurrent_peak = if self.config.double_buffer_pingpong && self.tiles.len() >= 2 {
+            max_tile_peak
+                .checked_mul(2)
+                .ok_or(ScheduleError::SizeOverflow("dual-bank peak_sram_bytes"))?
+        } else {
+            max_tile_peak
+        };
+        let expected_peak = min_concurrent_peak.max(max_phys_end);
+        if self.report.peak_sram_bytes < expected_peak {
+            return Err(ScheduleError::SramBudgetExceeded {
+                required_bytes: expected_peak,
+                budget_bytes: self.report.peak_sram_bytes,
+                hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+            });
+        }
+
+        // Verify K-split persistent accumulator offset/size/bank invariance across consecutive K-tiles.
+        if self.strategy == TileStrategy::PerOp3d {
+            for (idx, cur) in self.tiles.iter().enumerate() {
+                if !cur.accumulate_partial {
+                    continue;
+                }
+                if idx == 0 {
+                    return Err(ScheduleError::InvalidConfig(format!(
+                        "tile {} sets accumulate_partial=true without a preceding K-tile",
+                        cur.tile_index
+                    )));
+                }
+                let prev = &self.tiles[idx - 1];
+                if prev.op_start != cur.op_start
+                    || prev.op_end != cur.op_end
+                    || prev.m_range != cur.m_range
+                    || prev.n_range != cur.n_range
+                    || prev.k_range.end() != cur.k_range.start
+                    || prev.sram_bank_base_offset != cur.sram_bank_base_offset
+                {
+                    return Err(ScheduleError::InvalidConfig(format!(
+                        "K-split tile {} does not continue tile {} on the same (M,N) block and bank",
+                        cur.tile_index, prev.tile_index
+                    )));
+                }
+                let prev_acc = prev
+                    .sram_allocations
+                    .iter()
+                    .find(|a| a.kind == BufferKind::OpScratch)
+                    .ok_or_else(|| {
+                        ScheduleError::InvalidConfig(format!(
+                            "K-split tile {} missing persistent OpScratch accumulator",
+                            prev.tile_index
+                        ))
+                    })?;
+                let cur_acc = cur
+                    .sram_allocations
+                    .iter()
+                    .find(|a| a.kind == BufferKind::OpScratch)
+                    .ok_or_else(|| {
+                        ScheduleError::InvalidConfig(format!(
+                            "K-split tile {} missing persistent OpScratch accumulator",
+                            cur.tile_index
+                        ))
+                    })?;
+                if prev_acc.sram_offset != cur_acc.sram_offset
+                    || prev_acc.aligned_bytes != cur_acc.aligned_bytes
+                    || prev_acc.raw_bytes != cur_acc.raw_bytes
+                {
+                    return Err(ScheduleError::OverlapDetected {
+                        buf_a: prev_acc.buffer_id,
+                        buf_b: cur_acc.buffer_id,
+                        detail: format!(
+                            "K-split accumulator drifted between tile {} ([{:#x}..{:#x}]) and tile {} ([{:#x}..{:#x}])",
+                            prev.tile_index,
+                            prev_acc.sram_offset,
+                            prev_acc.sram_end(),
+                            cur.tile_index,
+                            cur_acc.sram_offset,
+                            cur_acc.sram_end()
+                        ),
+                    });
+                }
+            }
         }
 
         Ok(())
@@ -744,11 +1033,15 @@ pub fn analyze_lifetimes(
                 .unwrap();
 
             // Only alias dying intermediate activations (never GraphInput/Weight/GraphOutput)
-            // with matching aligned byte size.
+            // with matching aligned byte size and identical element dtype so mixed-dtype widening
+            // elementwise writes (e.g., Int8 -> Fp32 inside 64 B alignment) never clobber unread lanes.
+            let in_dtype = graph.require_tensor(cand_in)?.dtype;
+            let out_dtype = graph.require_tensor(out_id)?.dtype;
             let can_alias = lifetimes[in_idx].kind == BufferKind::Activation
                 && lifetimes[in_idx].end_step == step
                 && lifetimes[out_idx].start_step == step
-                && lifetimes[in_idx].aligned_bytes == lifetimes[out_idx].aligned_bytes;
+                && lifetimes[in_idx].aligned_bytes == lifetimes[out_idx].aligned_bytes
+                && in_dtype == out_dtype;
 
             if can_alias {
                 lifetimes[out_idx].inplace_alias_of = Some(in_buf_id);
@@ -818,10 +1111,33 @@ fn insert_and_coalesce_free_span(free_spans: &mut Vec<FreeSpan>, offset: usize, 
 }
 
 /// Deterministic Best-Fit-Decreasing static lifetime packer with free-span coalescing.
+///
+/// Enforces `peak_sram_bytes <= budget_bytes.min(H14_HARD_SRAM_LIMIT_BYTES)` and runs
+/// [`verify_sram_allocations`] on every accepted layout.
 fn pack_lifetimes(
     lifetimes: &[BufferLifetime],
     align_bytes: usize,
+    budget_bytes: usize,
 ) -> Result<PackedSram, ScheduleError> {
+    pack_lifetimes_pinned(lifetimes, align_bytes, budget_bytes, None)
+}
+
+/// Deterministic Best-Fit-Decreasing packer that optionally pins `pinned_buf_id`
+/// first at SRAM offset `0` (e.g., persistent K-split accumulators).
+///
+/// Enforces `peak_sram_bytes <= budget_bytes.min(H14_HARD_SRAM_LIMIT_BYTES)` and runs
+/// [`verify_sram_allocations`] on every accepted layout.
+fn pack_lifetimes_pinned(
+    lifetimes: &[BufferLifetime],
+    align_bytes: usize,
+    budget_bytes: usize,
+    pinned_buf_id: Option<u32>,
+) -> Result<PackedSram, ScheduleError> {
+    if align_bytes == 0 || !align_bytes.is_power_of_two() {
+        return Err(ScheduleError::InvalidConfig(format!(
+            "align_bytes={align_bytes} must be power-of-two > 0"
+        )));
+    }
     if lifetimes.is_empty() {
         return Ok(PackedSram {
             allocations: Vec::new(),
@@ -864,10 +1180,13 @@ fn pack_lifetimes(
         born_indices.sort_by(|&ia, &ib| {
             let a = &lifetimes[ia];
             let b = &lifetimes[ib];
-            // Non-aliases before aliases; within each group largest aligned_bytes first.
-            a.inplace_alias_of
-                .is_some()
-                .cmp(&b.inplace_alias_of.is_some())
+            let a_pinned = pinned_buf_id == Some(a.buffer_id);
+            let b_pinned = pinned_buf_id == Some(b.buffer_id);
+            // Pinned buffer first (fixed offset 0 at step 0), then non-aliases before aliases,
+            // then largest aligned_bytes first, then buffer_id tie-break.
+            b_pinned
+                .cmp(&a_pinned)
+                .then_with(|| a.inplace_alias_of.is_some().cmp(&b.inplace_alias_of.is_some()))
                 .then_with(|| b.aligned_bytes.cmp(&a.aligned_bytes))
                 .then_with(|| a.buffer_id.cmp(&b.buffer_id))
         });
@@ -958,6 +1277,15 @@ fn pack_lifetimes(
         }
     }
 
+    let effective_budget = budget_bytes.min(H14_HARD_SRAM_LIMIT_BYTES);
+    if peak_sram_bytes > effective_budget {
+        return Err(ScheduleError::SramBudgetExceeded {
+            required_bytes: peak_sram_bytes,
+            budget_bytes: effective_budget,
+            hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+        });
+    }
+
     allocations.sort_unstable_by_key(|a| a.buffer_id);
     verify_sram_allocations(&allocations, peak_sram_bytes, align_bytes)?;
 
@@ -968,13 +1296,80 @@ fn pack_lifetimes(
     })
 }
 
-/// Independent `O(A^2)` verifier proving alignment, bounds, and zero pairwise live overlaps.
-pub fn verify_sram_allocations(
-    allocations: &[SramAllocation],
+fn is_valid_alias_handoff(a: &SramSpanRecord, b: &SramSpanRecord) -> bool {
+    a.physical_slot_id == b.physical_slot_id
+        && a.sram_offset == b.sram_offset
+        && a.aligned_bytes == b.aligned_bytes
+        && ((b.aliased_from == Some(a.buffer_id) && a.end_step == b.start_step)
+            || (a.aliased_from == Some(b.buffer_id) && b.end_step == a.start_step))
+}
+
+fn format_overlap_error(
+    idx_a: usize,
+    a: &SramSpanRecord,
+    idx_b: usize,
+    b: &SramSpanRecord,
+    named: Option<&[SramAllocation]>,
+) -> ScheduleError {
+    let (first_idx, first, second_idx, second) = if idx_a <= idx_b {
+        (idx_a, a, idx_b, b)
+    } else {
+        (idx_b, b, idx_a, a)
+    };
+    let name_a = named
+        .and_then(|s| s.get(first_idx))
+        .map_or("buf", |x| x.name.as_str());
+    let name_b = named
+        .and_then(|s| s.get(second_idx))
+        .map_or("buf", |x| x.name.as_str());
+    ScheduleError::OverlapDetected {
+        buf_a: first.buffer_id,
+        buf_b: second.buffer_id,
+        detail: format!(
+            "`{name_a}` [{:#x}..{:#x}] steps {}..={} conflicts with `{name_b}` [{:#x}..{:#x}] steps {}..={}",
+            first.sram_offset,
+            first.sram_offset + first.aligned_bytes,
+            first.start_step,
+            first.end_step,
+            second.sram_offset,
+            second.sram_offset + second.aligned_bytes,
+            second.start_step,
+            second.end_step
+        ),
+    }
+}
+
+fn verify_sram_span_records_inner(
+    records: &[SramSpanRecord],
+    named: Option<&[SramAllocation]>,
     peak_sram_bytes: usize,
     align_bytes: usize,
 ) -> Result<(), ScheduleError> {
-    for a in allocations {
+    if align_bytes == 0 || !align_bytes.is_power_of_two() {
+        return Err(ScheduleError::InvalidConfig(format!(
+            "align_bytes={align_bytes} must be power-of-two > 0"
+        )));
+    }
+
+    let mut events: Vec<(usize, u8, usize, usize)> =
+        Vec::with_capacity(records.len().saturating_mul(2));
+
+    for (idx, a) in records.iter().enumerate() {
+        let label = named
+            .and_then(|s| s.get(idx))
+            .map_or("buf", |x| x.name.as_str());
+        if a.aligned_bytes == 0 || a.aligned_bytes < a.raw_bytes {
+            return Err(ScheduleError::InvalidConfig(format!(
+                "buffer {} `{label}` has invalid sizes raw_bytes={} aligned_bytes={}",
+                a.buffer_id, a.raw_bytes, a.aligned_bytes
+            )));
+        }
+        if a.start_step > a.end_step {
+            return Err(ScheduleError::InvalidConfig(format!(
+                "buffer {} `{label}` has inverted lifetime start_step={} > end_step={}",
+                a.buffer_id, a.start_step, a.end_step
+            )));
+        }
         if !a.sram_offset.is_multiple_of(align_bytes) {
             return Err(ScheduleError::AlignmentViolation {
                 buffer_id: a.buffer_id,
@@ -989,56 +1384,94 @@ pub fn verify_sram_allocations(
                 align: align_bytes,
             });
         }
-        if a.sram_end() > peak_sram_bytes {
+        let end = a
+            .sram_offset
+            .checked_add(a.aligned_bytes)
+            .ok_or(ScheduleError::SizeOverflow("SramAllocation sram_end"))?;
+        if end > peak_sram_bytes || end > H14_HARD_SRAM_LIMIT_BYTES {
             return Err(ScheduleError::SramBudgetExceeded {
-                required_bytes: a.sram_end(),
+                required_bytes: end,
                 budget_bytes: peak_sram_bytes,
                 hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
             });
         }
+
+        // Start events (0) precede End events (1) at identical steps because lifetimes are closed.
+        events.push((a.start_step, 0, a.sram_offset, idx));
+        events.push((a.end_step, 1, a.sram_offset, idx));
     }
 
-    for i in 0..allocations.len() {
-        let a = &allocations[i];
-        for b in allocations.iter().skip(i + 1) {
-            let time_overlaps = a.start_step <= b.end_step && b.start_step <= a.end_step;
-            if !time_overlaps {
-                continue;
-            }
-            let bytes_overlap = a.sram_offset < b.sram_end() && b.sram_offset < a.sram_end();
-            if !bytes_overlap {
-                continue;
-            }
+    if records.len() < 2 {
+        return Ok(());
+    }
 
-            // Allowed ONLY for valid in-place alias handoff sharing the exact physical slot
-            // at the exact step boundary (`a.end_step == b.start_step` or vice versa).
-            let valid_alias_handoff = a.physical_slot_id == b.physical_slot_id
-                && ((b.aliased_from == Some(a.buffer_id) && a.end_step == b.start_step)
-                    || (a.aliased_from == Some(b.buffer_id) && b.end_step == a.start_step));
+    events.sort_unstable();
+    // Active intervals ordered by `(sram_offset, sram_end, record_index)`.
+    // Every pair in `active` is either byte-disjoint or a validated exact-span alias handoff.
+    let mut active: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
 
-            if !valid_alias_handoff {
-                return Err(ScheduleError::OverlapDetected {
-                    buf_a: a.buffer_id,
-                    buf_b: b.buffer_id,
-                    detail: format!(
-                        "`{}` [{:#x}..{:#x}] steps {}..={} conflicts with `{}` [{:#x}..{:#x}] steps {}..={}",
-                        a.name,
-                        a.sram_offset,
-                        a.sram_end(),
-                        a.start_step,
-                        a.end_step,
-                        b.name,
-                        b.sram_offset,
-                        b.sram_end(),
-                        b.start_step,
-                        b.end_step
-                    ),
-                });
+    for (_, ev_kind, _, idx) in events {
+        let cur = &records[idx];
+        let cur_off = cur.sram_offset;
+        let cur_end = cur.sram_offset + cur.aligned_bytes;
+
+        if ev_kind == 0 {
+            // Check nearest active intervals starting strictly before `cur_off`.
+            for &(_, other_end, other_idx) in active.range(..(cur_off, 0, 0)).rev() {
+                if other_end <= cur_off {
+                    break;
+                }
+                let other = &records[other_idx];
+                if !is_valid_alias_handoff(other, cur) {
+                    return Err(format_overlap_error(other_idx, other, idx, cur, named));
+                }
             }
+            // Check all active intervals starting in `[cur_off, cur_end)`.
+            for &(_, _, other_idx) in active.range((cur_off, 0, 0)..(cur_end, 0, 0)) {
+                let other = &records[other_idx];
+                if !is_valid_alias_handoff(other, cur) {
+                    return Err(format_overlap_error(other_idx, other, idx, cur, named));
+                }
+            }
+            active.insert((cur_off, cur_end, idx));
+        } else {
+            active.remove(&(cur_off, cur_end, idx));
         }
     }
 
     Ok(())
+}
+
+/// Independent `O(N log N)` sweep-line verifier proving alignment, bounds, lifetime monotonicity,
+/// and zero illegal live byte-range overlaps over zero-allocation [`SramSpanRecord`] slices.
+pub fn verify_sram_span_records(
+    records: &[SramSpanRecord],
+    peak_sram_bytes: usize,
+    align_bytes: usize,
+) -> Result<(), ScheduleError> {
+    verify_sram_span_records_inner(records, None, peak_sram_bytes, align_bytes)
+}
+
+/// Independent `O(N log N)` sweep-line verifier proving alignment, bounds, and zero pairwise live overlaps.
+pub fn verify_sram_allocations(
+    allocations: &[SramAllocation],
+    peak_sram_bytes: usize,
+    align_bytes: usize,
+) -> Result<(), ScheduleError> {
+    let records: Vec<SramSpanRecord> = allocations
+        .iter()
+        .map(|a| SramSpanRecord {
+            buffer_id: a.buffer_id,
+            sram_offset: a.sram_offset,
+            raw_bytes: a.raw_bytes,
+            aligned_bytes: a.aligned_bytes,
+            start_step: a.start_step,
+            end_step: a.end_step,
+            physical_slot_id: a.physical_slot_id,
+            aliased_from: a.aliased_from,
+        })
+        .collect();
+    verify_sram_span_records_inner(&records, Some(allocations), peak_sram_bytes, align_bytes)
 }
 
 // ============================================================================
@@ -1065,52 +1498,51 @@ pub fn schedule_graph(
 
     // 2. Attempt untiled single-island static lifetime allocation first.
     let untiled_lifetimes = analyze_lifetimes(graph, config)?;
-    let untiled_packed = pack_lifetimes(&untiled_lifetimes, config.sram_align_bytes)?;
-
-    if untiled_packed.peak_sram_bytes <= per_tile_budget {
-        let (dma_in_bytes, dma_out_bytes) = compute_untiled_dma_bytes(graph);
-        let (m_len, n_len, k_len) = primary_graph_extent(graph);
-        let tile = ScheduledTile {
-            tile_index: 0,
-            op_start: 0,
-            op_end: graph.nodes.len(),
-            m_range: TileRange::new(0, m_len),
-            n_range: TileRange::new(0, n_len),
-            k_range: TileRange::new(0, k_len),
-            accumulate_partial: false,
-            peak_sram_bytes: untiled_packed.peak_sram_bytes,
-            dma_in_bytes,
-            dma_out_bytes,
-            sram_allocations: untiled_packed.allocations.clone(),
-        };
-        let report = build_memory_report(
-            untiled_packed.peak_sram_bytes,
-            untiled_packed.naive_sum_bytes,
-            host_bo_total_bytes,
-            std::slice::from_ref(&tile),
-            false,
-            summary.total_flops,
-            config,
-        );
-        let schedule = TileSchedule {
-            graph_name: graph.name.clone(),
-            config: *config,
-            strategy: TileStrategy::Untiled,
-            allocations: untiled_packed.allocations,
-            tiles: vec![tile],
-            host_bindings,
-            report,
-        };
-        schedule.verify_invariants()?;
-        return Ok(schedule);
-    }
-
-    if !config.allow_tiling {
-        return Err(ScheduleError::SramBudgetExceeded {
-            required_bytes: untiled_packed.peak_sram_bytes,
-            budget_bytes: per_tile_budget,
-            hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
-        });
+    match pack_lifetimes(&untiled_lifetimes, config.sram_align_bytes, per_tile_budget) {
+        Ok(untiled_packed) => {
+            let (dma_in_bytes, dma_out_bytes) = compute_untiled_dma_bytes(graph);
+            let (m_len, n_len, k_len) = primary_graph_extent(graph);
+            let tile = ScheduledTile {
+                tile_index: 0,
+                op_start: 0,
+                op_end: graph.nodes.len(),
+                m_range: TileRange::new(0, m_len),
+                n_range: TileRange::new(0, n_len),
+                k_range: TileRange::new(0, k_len),
+                accumulate_partial: false,
+                sram_bank_base_offset: 0,
+                peak_sram_bytes: untiled_packed.peak_sram_bytes,
+                dma_in_bytes,
+                dma_out_bytes,
+                sram_allocations: untiled_packed.allocations.clone(),
+            };
+            let report = build_memory_report(
+                untiled_packed.peak_sram_bytes,
+                untiled_packed.naive_sum_bytes,
+                host_bo_total_bytes,
+                std::slice::from_ref(&tile),
+                false,
+                summary.total_flops,
+                config,
+            );
+            let schedule = TileSchedule {
+                graph_name: graph.name.clone(),
+                config: *config,
+                strategy: TileStrategy::Untiled,
+                allocations: untiled_packed.allocations,
+                tiles: vec![tile],
+                host_bindings,
+                report,
+            };
+            schedule.verify_invariants()?;
+            return Ok(schedule);
+        }
+        Err(err @ ScheduleError::SramBudgetExceeded { .. }) => {
+            if !config.allow_tiling {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
     }
 
     // 3. Strategy 1: Fused spatial/sequence tiling keeping all ops fused inside SRAM.
@@ -1121,10 +1553,16 @@ pub fn schedule_graph(
             .map(|t| t.peak_sram_bytes)
             .max()
             .unwrap_or(0);
+        let max_phys_end = plan
+            .tiles
+            .iter()
+            .map(|t| t.sram_bank_base_offset.saturating_add(t.peak_sram_bytes))
+            .max()
+            .unwrap_or(0);
         let concurrent_peak = if config.double_buffer_pingpong && plan.tiles.len() >= 2 {
-            max_tile_peak.saturating_mul(2)
+            max_tile_peak.saturating_mul(2).max(max_phys_end)
         } else {
-            max_tile_peak
+            max_tile_peak.max(max_phys_end)
         };
         let report = build_memory_report(
             concurrent_peak,
@@ -1151,10 +1589,15 @@ pub fn schedule_graph(
     // 4. Strategy 2: Per-op 3D (M, N, K) tiling (handles >32 MiB weight matrices too).
     let (tiles, naive_sum) = try_per_op_3d_tiling(graph, config, per_tile_budget)?;
     let max_tile_peak = tiles.iter().map(|t| t.peak_sram_bytes).max().unwrap_or(0);
+    let max_phys_end = tiles
+        .iter()
+        .map(|t| t.sram_bank_base_offset.saturating_add(t.peak_sram_bytes))
+        .max()
+        .unwrap_or(0);
     let concurrent_peak = if config.double_buffer_pingpong && tiles.len() >= 2 {
-        max_tile_peak.saturating_mul(2)
+        max_tile_peak.saturating_mul(2).max(max_phys_end)
     } else {
-        max_tile_peak
+        max_tile_peak.max(max_phys_end)
     };
     let template_allocs = tiles
         .first()
@@ -1381,7 +1824,16 @@ fn detect_fused_tile_axis(graph: &H14Graph) -> Option<(TensorAxis, usize)> {
             },
             H14Op::LayerNorm(ln) => ln.axis != candidate,
             H14Op::Softmax(sm) => sm.axis != candidate && !sm.causal_mask,
-            H14Op::Activation(_) | H14Op::ResidualAdd(_) => true,
+            H14Op::Activation(_) => true,
+            H14Op::ResidualAdd(add) => {
+                let lhs_ok = graph.tensor(add.lhs).is_some_and(|t| {
+                    t.role != MemoryRole::Weight || t.shape.dim(candidate) == 1
+                });
+                let rhs_ok = graph.tensor(add.rhs).is_some_and(|t| {
+                    t.role != MemoryRole::Weight || t.shape.dim(candidate) == 1
+                });
+                lhs_ok && rhs_ok
+            }
             H14Op::DepthwiseConv1d(dw) => {
                 candidate == TensorAxis::H
                     || (dw.kernel_size == 1 && dw.stride == 1 && dw.padding == 0)
@@ -1448,11 +1900,16 @@ fn try_fused_spatial_tiling(
     let mut chosen: Option<(usize, PackedSram)> = None;
     for tile_len in candidate_tile_sizes(total_extent) {
         let sub = clone_graph_with_tiled_axis(graph, axis, tile_len);
-        let lifetimes = analyze_lifetimes(&sub, config)?;
-        let packed = pack_lifetimes(&lifetimes, config.sram_align_bytes)?;
-        if packed.peak_sram_bytes <= per_tile_budget {
-            chosen = Some((tile_len, packed));
-            break;
+        let Ok(lifetimes) = analyze_lifetimes(&sub, config) else {
+            return Ok(None);
+        };
+        match pack_lifetimes(&lifetimes, config.sram_align_bytes, per_tile_budget) {
+            Ok(packed) => {
+                chosen = Some((tile_len, packed));
+                break;
+            }
+            Err(ScheduleError::SramBudgetExceeded { .. }) => continue,
+            Err(err) => return Err(err),
         }
     }
 
@@ -1472,12 +1929,15 @@ fn try_fused_spatial_tiling(
         let packed = if len == tile_len {
             full_tile_packed.clone()
         } else {
-            let lifetimes = analyze_lifetimes(&sub, config)?;
-            pack_lifetimes(&lifetimes, config.sram_align_bytes)?
+            let Ok(lifetimes) = analyze_lifetimes(&sub, config) else {
+                return Ok(None);
+            };
+            match pack_lifetimes(&lifetimes, config.sram_align_bytes, per_tile_budget) {
+                Ok(p) => p,
+                Err(ScheduleError::SramBudgetExceeded { .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         };
-        if packed.peak_sram_bytes > per_tile_budget {
-            return Ok(None);
-        }
 
         // Conservatively include per-tile input + weight DMA-in since later ops in a
         // tile may reuse freed earlier weight SRAM spans.
@@ -1492,6 +1952,7 @@ fn try_fused_spatial_tiling(
             n_range: TileRange::new(0, n_len),
             k_range: TileRange::new(0, k_len),
             accumulate_partial: false,
+            sram_bank_base_offset: 0,
             peak_sram_bytes: packed.peak_sram_bytes,
             dma_in_bytes,
             dma_out_bytes,
@@ -1500,6 +1961,12 @@ fn try_fused_spatial_tiling(
 
         offset += len;
         tile_index += 1;
+    }
+
+    if config.double_buffer_pingpong && tiles.len() >= 2 {
+        for (idx, tile) in tiles.iter_mut().enumerate() {
+            tile.sram_bank_base_offset = if idx % 2 == 1 { per_tile_budget } else { 0 };
+        }
     }
 
     Ok(Some(FusedTilePlan {
@@ -1530,7 +1997,10 @@ fn try_per_op_3d_tiling(
                 let inp_dtype = graph.require_tensor(m.input)?.dtype;
                 let wt_dtype = graph.require_tensor(m.weight)?.dtype;
                 let out_dtype = graph.require_tensor(m.output)?.dtype;
-                let has_bias = m.bias.is_some();
+                let bias_dtype = match m.bias {
+                    Some(bid) => Some(graph.require_tensor(bid)?.dtype),
+                    None => None,
+                };
 
                 let (tm, tn, tk) = find_matmul_3d_tile(
                     dims.batch,
@@ -1540,7 +2010,7 @@ fn try_per_op_3d_tiling(
                     inp_dtype,
                     wt_dtype,
                     out_dtype,
-                    has_bias,
+                    bias_dtype,
                     m.accumulate_fp32,
                     config.sram_align_bytes,
                     per_tile_budget,
@@ -1559,32 +2029,34 @@ fn try_per_op_3d_tiling(
                             let is_last_k = k0 + cur_k == dims.k;
                             let need_accum = m.accumulate_fp32 || dims.k > tk;
 
-                            let (lifetimes, dma_in, dma_out) = build_matmul_tile_lifetimes(
-                                &node.name,
-                                m.input,
-                                m.weight,
-                                m.bias,
-                                m.output,
-                                dims.batch,
-                                cur_m,
-                                cur_n,
-                                cur_k,
-                                inp_dtype,
-                                wt_dtype,
-                                out_dtype,
-                                has_bias && is_last_k,
-                                need_accum,
-                                is_last_k,
+                            let (lifetimes, dma_in, dma_out, accum_buf_id) =
+                                build_matmul_tile_lifetimes(
+                                    &node.name,
+                                    node.id,
+                                    m.input,
+                                    m.weight,
+                                    m.bias,
+                                    m.output,
+                                    dims.batch,
+                                    cur_m,
+                                    cur_n,
+                                    cur_k,
+                                    inp_dtype,
+                                    wt_dtype,
+                                    out_dtype,
+                                    if is_last_k { bias_dtype } else { None },
+                                    need_accum,
+                                    is_last_k,
+                                    config.sram_align_bytes,
+                                )?;
+                            // Pin `fp32_accum` at fixed offset 0 across every K-tile of `(m0, n0)`
+                            // so tail `cur_k < tk` or `is_last_k` bias cannot shift/clobber partial sums.
+                            let packed = pack_lifetimes_pinned(
+                                &lifetimes,
                                 config.sram_align_bytes,
+                                per_tile_budget,
+                                accum_buf_id,
                             )?;
-                            let packed = pack_lifetimes(&lifetimes, config.sram_align_bytes)?;
-                            if packed.peak_sram_bytes > per_tile_budget {
-                                return Err(ScheduleError::SramBudgetExceeded {
-                                    required_bytes: packed.peak_sram_bytes,
-                                    budget_bytes: per_tile_budget,
-                                    hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
-                                });
-                            }
 
                             total_naive_sum =
                                 total_naive_sum.saturating_add(packed.naive_sum_bytes);
@@ -1596,6 +2068,7 @@ fn try_per_op_3d_tiling(
                                 n_range: TileRange::new(n0, cur_n),
                                 k_range: TileRange::new(k0, cur_k),
                                 accumulate_partial: !is_first_k,
+                                sram_bank_base_offset: 0,
                                 peak_sram_bytes: packed.peak_sram_bytes,
                                 dma_in_bytes: dma_in,
                                 dma_out_bytes: dma_out,
@@ -1614,12 +2087,37 @@ fn try_per_op_3d_tiling(
                 let out = graph.require_tensor(ln.output)?;
                 let norm_dim = inp.shape.dim(ln.axis);
                 let total_slices = inp.shape.numel().unwrap_or(0) / norm_dim.max(1);
-                let param_bytes = usize::from(ln.gamma.is_some())
-                    .saturating_add(usize::from(ln.beta.is_some()))
-                    .saturating_mul(align_up(norm_dim * inp.dtype.bytes_per_elem(), config.sram_align_bytes));
+                let mut const_params = Vec::with_capacity(2);
+                if let Some(gid) = ln.gamma {
+                    let g = graph.require_tensor(gid)?;
+                    let g_raw = TensorShape::channel_vec(norm_dim)
+                        .ane_padded_bytes(g.dtype)
+                        .ok_or(ScheduleError::SizeOverflow("layernorm gamma"))?;
+                    const_params.push(ConstParamSpec {
+                        tensor_id: gid,
+                        kind: BufferKind::Weight,
+                        name_suffix: "gamma",
+                        raw_bytes: g_raw,
+                    });
+                }
+                if let Some(bid) = ln.beta
+                    && ln.beta != ln.gamma
+                {
+                    let b = graph.require_tensor(bid)?;
+                    let b_raw = TensorShape::channel_vec(norm_dim)
+                        .ane_padded_bytes(b.dtype)
+                        .ok_or(ScheduleError::SizeOverflow("layernorm beta"))?;
+                    const_params.push(ConstParamSpec {
+                        tensor_id: bid,
+                        kind: BufferKind::Weight,
+                        name_suffix: "beta",
+                        raw_bytes: b_raw,
+                    });
+                }
 
                 emit_slice_tiled_op(
                     &node.name,
+                    node.id,
                     op_idx,
                     ln.input,
                     ln.output,
@@ -1627,7 +2125,8 @@ fn try_per_op_3d_tiling(
                     norm_dim,
                     inp.dtype,
                     out.dtype,
-                    param_bytes,
+                    &const_params,
+                    None,
                     8, // FP32 mean + inv_std scratch per slice
                     config.sram_align_bytes,
                     per_tile_budget,
@@ -1644,6 +2143,7 @@ fn try_per_op_3d_tiling(
 
                 emit_slice_tiled_op(
                     &node.name,
+                    node.id,
                     op_idx,
                     sm.input,
                     sm.output,
@@ -1651,7 +2151,8 @@ fn try_per_op_3d_tiling(
                     sm_dim,
                     inp.dtype,
                     out.dtype,
-                    0,
+                    &[],
+                    None,
                     8, // FP32 max + sum_exp scratch per slice
                     config.sram_align_bytes,
                     per_tile_budget,
@@ -1666,6 +2167,7 @@ fn try_per_op_3d_tiling(
                 let total_elems = inp.shape.numel().unwrap_or(0);
                 emit_slice_tiled_op(
                     &node.name,
+                    node.id,
                     op_idx,
                     act.input,
                     act.output,
@@ -1673,7 +2175,8 @@ fn try_per_op_3d_tiling(
                     1,
                     inp.dtype,
                     out.dtype,
-                    0,
+                    &[],
+                    None,
                     0,
                     config.sram_align_bytes,
                     per_tile_budget,
@@ -1687,18 +2190,36 @@ fn try_per_op_3d_tiling(
                 let rhs = graph.require_tensor(add.rhs)?;
                 let out = graph.require_tensor(add.output)?;
                 let total_elems = lhs.shape.numel().unwrap_or(0);
-                let rhs_extra_per_elem = if rhs.shape == lhs.shape {
-                    rhs.dtype.bytes_per_elem()
+                let rhs_kind = if rhs.role == MemoryRole::Weight {
+                    BufferKind::Weight
                 } else {
-                    0
+                    BufferKind::GraphInput
                 };
-                let rhs_const_bytes = if rhs.shape == lhs.shape {
-                    0
-                } else {
-                    align_up(rhs.sram_bytes().unwrap_or(0), config.sram_align_bytes)
-                };
+                let mut const_params = Vec::new();
+                let mut sliced_extra = None;
+                if add.rhs != add.lhs {
+                    if rhs.shape == lhs.shape {
+                        sliced_extra = Some(SlicedExtraInput {
+                            tensor_id: add.rhs,
+                            kind: rhs_kind,
+                            name_suffix: "rhs_slice",
+                            dtype: rhs.dtype,
+                        });
+                    } else {
+                        let rhs_raw = rhs
+                            .sram_bytes()
+                            .ok_or(ScheduleError::SizeOverflow("residual_add rhs"))?;
+                        const_params.push(ConstParamSpec {
+                            tensor_id: add.rhs,
+                            kind: rhs_kind,
+                            name_suffix: "rhs_bcast",
+                            raw_bytes: rhs_raw,
+                        });
+                    }
+                }
                 emit_slice_tiled_op(
                     &node.name,
+                    node.id,
                     op_idx,
                     add.lhs,
                     add.output,
@@ -1706,8 +2227,9 @@ fn try_per_op_3d_tiling(
                     1,
                     lhs.dtype,
                     out.dtype,
-                    rhs_const_bytes,
-                    rhs_extra_per_elem,
+                    &const_params,
+                    sliced_extra,
+                    0,
                     config.sram_align_bytes,
                     per_tile_budget,
                     &mut tiles,
@@ -1719,8 +2241,13 @@ fn try_per_op_3d_tiling(
                 let inp = graph.require_tensor(dw.input)?;
                 let wt = graph.require_tensor(dw.weight)?;
                 let out = graph.require_tensor(dw.output)?;
+                let bias_dtype = match dw.bias {
+                    Some(bid) => Some(graph.require_tensor(bid)?.dtype),
+                    None => None,
+                };
                 emit_depthwise_conv1d_channel_tiles(
                     &node.name,
+                    node.id,
                     op_idx,
                     dw.input,
                     dw.weight,
@@ -1731,6 +2258,7 @@ fn try_per_op_3d_tiling(
                     dw.kernel_size,
                     inp.dtype,
                     wt.dtype,
+                    bias_dtype,
                     out.dtype,
                     dw.accumulate_fp32 && out.dtype != DType::Fp32,
                     config.sram_align_bytes,
@@ -1743,7 +2271,31 @@ fn try_per_op_3d_tiling(
         }
     }
 
+    if config.double_buffer_pingpong && tiles.len() >= 2 {
+        let mut bank = 0usize;
+        for (idx, tile) in tiles.iter_mut().enumerate() {
+            if idx > 0 && !tile.accumulate_partial {
+                bank ^= 1;
+            }
+            tile.sram_bank_base_offset = if bank == 1 { per_tile_budget } else { 0 };
+        }
+    }
+
     Ok((tiles, total_naive_sum))
+}
+
+struct ConstParamSpec {
+    tensor_id: TensorId,
+    kind: BufferKind,
+    name_suffix: &'static str,
+    raw_bytes: usize,
+}
+
+struct SlicedExtraInput {
+    tensor_id: TensorId,
+    kind: BufferKind,
+    name_suffix: &'static str,
+    dtype: DType,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1755,17 +2307,16 @@ fn matmul_tile_peak_bytes(
     inp_dtype: DType,
     wt_dtype: DType,
     out_dtype: DType,
-    has_bias: bool,
+    bias_dtype: Option<DType>,
     need_accum: bool,
     align_bytes: usize,
 ) -> Option<usize> {
     let inp_bytes = TensorShape::nchw(batch, 1, tm, tk).ane_padded_bytes(inp_dtype)?;
     let wt_bytes = TensorShape::nchw(1, 1, tn, tk).ane_padded_bytes(wt_dtype)?;
     let out_bytes = TensorShape::nchw(batch, 1, tm, tn).ane_padded_bytes(out_dtype)?;
-    let bias_bytes = if has_bias {
-        checked_align_up(tn.checked_mul(out_dtype.bytes_per_elem())?, align_bytes)?
-    } else {
-        0
+    let bias_bytes = match bias_dtype {
+        Some(bd) => checked_align_up(TensorShape::channel_vec(tn).ane_padded_bytes(bd)?, align_bytes)?,
+        None => 0,
     };
     let accum_bytes = if need_accum {
         checked_align_up(batch.checked_mul(tm)?.checked_mul(tn)?.checked_mul(4)?, align_bytes)?
@@ -1789,7 +2340,7 @@ fn find_matmul_3d_tile(
     inp_dtype: DType,
     wt_dtype: DType,
     out_dtype: DType,
-    has_bias: bool,
+    bias_dtype: Option<DType>,
     accumulate_fp32: bool,
     align_bytes: usize,
     budget: usize,
@@ -1801,7 +2352,7 @@ fn find_matmul_3d_tile(
     for _ in 0..64 {
         let need_accum = accumulate_fp32 || tk < total_k;
         if let Some(peak) = matmul_tile_peak_bytes(
-            batch, tm, tn, tk, inp_dtype, wt_dtype, out_dtype, has_bias, need_accum, align_bytes,
+            batch, tm, tn, tk, inp_dtype, wt_dtype, out_dtype, bias_dtype, need_accum, align_bytes,
         ) && peak <= budget
         {
             return Ok((tm, tn, tk));
@@ -1819,7 +2370,7 @@ fn find_matmul_3d_tile(
     }
 
     let min_req = matmul_tile_peak_bytes(
-        batch, 1, 1, 1, inp_dtype, wt_dtype, out_dtype, has_bias, true, align_bytes,
+        batch, 1, 1, 1, inp_dtype, wt_dtype, out_dtype, bias_dtype, true, align_bytes,
     )
     .unwrap_or(usize::MAX);
     Err(ScheduleError::SramBudgetExceeded {
@@ -1844,6 +2395,7 @@ fn shrink_dim(d: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn build_matmul_tile_lifetimes(
     op_name: &str,
+    node_id: NodeId,
     input_id: TensorId,
     weight_id: TensorId,
     bias_id: Option<TensorId>,
@@ -1855,11 +2407,11 @@ fn build_matmul_tile_lifetimes(
     inp_dtype: DType,
     wt_dtype: DType,
     out_dtype: DType,
-    include_bias: bool,
+    bias_dtype: Option<DType>,
     need_accum: bool,
     write_output: bool,
     align_bytes: usize,
-) -> Result<(Vec<BufferLifetime>, usize, usize), ScheduleError> {
+) -> Result<(Vec<BufferLifetime>, usize, usize, Option<u32>), ScheduleError> {
     let inp_raw = TensorShape::nchw(batch, 1, cur_m, cur_k)
         .ane_padded_bytes(inp_dtype)
         .ok_or(ScheduleError::SizeOverflow("matmul tile input"))?;
@@ -1870,9 +2422,12 @@ fn build_matmul_tile_lifetimes(
         .ane_padded_bytes(out_dtype)
         .ok_or(ScheduleError::SizeOverflow("matmul tile output"))?;
 
-    let inp_aligned = align_up(inp_raw, align_bytes);
-    let wt_aligned = align_up(wt_raw, align_bytes);
-    let out_aligned = align_up(out_raw, align_bytes);
+    let inp_aligned = checked_align_up(inp_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("matmul tile input aligned"))?;
+    let wt_aligned = checked_align_up(wt_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("matmul tile weight aligned"))?;
+    let out_aligned = checked_align_up(out_raw, align_bytes)
+        .ok_or(ScheduleError::SizeOverflow("matmul tile output aligned"))?;
 
     let mut lifetimes = vec![
         BufferLifetime {
@@ -1916,9 +2471,14 @@ fn build_matmul_tile_lifetimes(
     let mut next_id = 3u32;
     let mut dma_in = inp_raw.saturating_add(wt_raw);
 
-    if include_bias && let Some(bid) = bias_id {
-        let bias_raw = cur_n.saturating_mul(out_dtype.bytes_per_elem());
-        let bias_aligned = align_up(bias_raw, align_bytes);
+    if let Some(bid) = bias_id
+        && let Some(bd) = bias_dtype
+    {
+        let bias_raw = TensorShape::channel_vec(cur_n)
+            .ane_padded_bytes(bd)
+            .ok_or(ScheduleError::SizeOverflow("matmul tile bias"))?;
+        let bias_aligned = checked_align_up(bias_raw, align_bytes)
+            .ok_or(ScheduleError::SizeOverflow("matmul tile bias aligned"))?;
         dma_in = dma_in.saturating_add(bias_raw);
         lifetimes.push(BufferLifetime {
             buffer_id: next_id,
@@ -1935,16 +2495,19 @@ fn build_matmul_tile_lifetimes(
         next_id += 1;
     }
 
-    if need_accum {
+    let accum_buf_id = if need_accum {
         let acc_raw = batch
-            .saturating_mul(cur_m)
-            .saturating_mul(cur_n)
-            .saturating_mul(4);
-        let acc_aligned = align_up(acc_raw, align_bytes);
+            .checked_mul(cur_m)
+            .and_then(|v| v.checked_mul(cur_n))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(ScheduleError::SizeOverflow("matmul tile accum"))?;
+        let acc_aligned = checked_align_up(acc_raw, align_bytes)
+            .ok_or(ScheduleError::SizeOverflow("matmul tile accum aligned"))?;
+        let id = next_id;
         lifetimes.push(BufferLifetime {
-            buffer_id: next_id,
+            buffer_id: id,
             tensor_id: None,
-            owner_node: None,
+            owner_node: Some(node_id),
             name: format!("{op_name}_fp32_accum"),
             kind: BufferKind::OpScratch,
             raw_bytes: acc_raw,
@@ -1953,15 +2516,19 @@ fn build_matmul_tile_lifetimes(
             end_step: 0,
             inplace_alias_of: None,
         });
-    }
+        Some(id)
+    } else {
+        None
+    };
 
     let dma_out = if write_output { out_raw } else { 0 };
-    Ok((lifetimes, dma_in, dma_out))
+    Ok((lifetimes, dma_in, dma_out, accum_buf_id))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_slice_tiled_op(
     op_name: &str,
+    node_id: NodeId,
     op_idx: usize,
     input_id: TensorId,
     output_id: TensorId,
@@ -1969,7 +2536,8 @@ fn emit_slice_tiled_op(
     slice_len: usize,
     inp_dtype: DType,
     out_dtype: DType,
-    const_param_bytes: usize,
+    const_params: &[ConstParamSpec],
+    sliced_extra: Option<SlicedExtraInput>,
     scratch_per_slice_bytes: usize,
     align_bytes: usize,
     per_tile_budget: usize,
@@ -1977,25 +2545,48 @@ fn emit_slice_tiled_op(
     total_naive_sum: &mut usize,
     next_tile_index: &mut usize,
 ) -> Result<(), ScheduleError> {
-    let bytes_per_slice_in = slice_len.saturating_mul(inp_dtype.bytes_per_elem());
-    let bytes_per_slice_out = slice_len.saturating_mul(out_dtype.bytes_per_elem());
+    let const_aligned_total: usize = const_params
+        .iter()
+        .try_fold(0usize, |acc, cp| {
+            let aligned = checked_align_up(cp.raw_bytes, align_bytes)?;
+            acc.checked_add(aligned)
+        })
+        .ok_or(ScheduleError::SizeOverflow("slice tile const_params"))?;
+    let const_raw_total: usize = const_params
+        .iter()
+        .fold(0usize, |acc, cp| acc.saturating_add(cp.raw_bytes));
+
+    let slice_bytes_for = |slices: usize, dtype: DType| -> Option<usize> {
+        let elems = slices.checked_mul(slice_len)?;
+        let raw = TensorShape::nchw(1, 1, 1, elems).ane_padded_bytes(dtype)?;
+        checked_align_up(raw, align_bytes)
+    };
 
     // Find the largest slice count per tile that fits within `per_tile_budget`.
     let mut tile_slices = total_slices.max(1);
     loop {
-        let in_b = align_up(tile_slices.saturating_mul(bytes_per_slice_in), align_bytes);
-        let out_b = align_up(tile_slices.saturating_mul(bytes_per_slice_out), align_bytes);
+        let in_b = slice_bytes_for(tile_slices, inp_dtype)
+            .ok_or(ScheduleError::SizeOverflow("slice tile input"))?;
+        let out_b = slice_bytes_for(tile_slices, out_dtype)
+            .ok_or(ScheduleError::SizeOverflow("slice tile output"))?;
+        let extra_b = match sliced_extra {
+            Some(ref ex) => slice_bytes_for(tile_slices, ex.dtype)
+                .ok_or(ScheduleError::SizeOverflow("slice tile extra input"))?,
+            None => 0,
+        };
         let scratch_b = if scratch_per_slice_bytes == 0 {
             0
         } else {
-            align_up(
+            checked_align_up(
                 tile_slices.saturating_mul(scratch_per_slice_bytes),
                 align_bytes,
             )
+            .ok_or(ScheduleError::SizeOverflow("slice tile scratch"))?
         };
         let total = in_b
             .saturating_add(out_b)
-            .saturating_add(const_param_bytes)
+            .saturating_add(extra_b)
+            .saturating_add(const_aligned_total)
             .saturating_add(scratch_b);
         if total <= per_tile_budget {
             break;
@@ -2013,8 +2604,15 @@ fn emit_slice_tiled_op(
     let mut s0 = 0usize;
     while s0 < total_slices {
         let cur = (total_slices - s0).min(tile_slices);
-        let in_raw = cur.saturating_mul(bytes_per_slice_in);
-        let out_raw = cur.saturating_mul(bytes_per_slice_out);
+        let elems = cur
+            .checked_mul(slice_len)
+            .ok_or(ScheduleError::SizeOverflow("slice tile elems"))?;
+        let in_raw = TensorShape::nchw(1, 1, 1, elems)
+            .ane_padded_bytes(inp_dtype)
+            .ok_or(ScheduleError::SizeOverflow("slice tile input raw"))?;
+        let out_raw = TensorShape::nchw(1, 1, 1, elems)
+            .ane_padded_bytes(out_dtype)
+            .ok_or(ScheduleError::SizeOverflow("slice tile output raw"))?;
         let scratch_raw = cur.saturating_mul(scratch_per_slice_bytes);
 
         let mut lifetimes = vec![
@@ -2045,15 +2643,36 @@ fn emit_slice_tiled_op(
         ];
 
         let mut next_id = 2u32;
-        if const_param_bytes > 0 {
+        let mut dma_in = in_raw.saturating_add(const_raw_total);
+
+        for cp in const_params {
             lifetimes.push(BufferLifetime {
                 buffer_id: next_id,
-                tensor_id: None,
+                tensor_id: Some(cp.tensor_id),
                 owner_node: None,
-                name: format!("{op_name}_params"),
-                kind: BufferKind::Weight,
-                raw_bytes: const_param_bytes,
-                aligned_bytes: align_up(const_param_bytes, align_bytes),
+                name: format!("{op_name}_{}", cp.name_suffix),
+                kind: cp.kind,
+                raw_bytes: cp.raw_bytes,
+                aligned_bytes: align_up(cp.raw_bytes, align_bytes),
+                start_step: 0,
+                end_step: 0,
+                inplace_alias_of: None,
+            });
+            next_id += 1;
+        }
+        if let Some(ref ex) = sliced_extra {
+            let ex_raw = TensorShape::nchw(1, 1, 1, elems)
+                .ane_padded_bytes(ex.dtype)
+                .ok_or(ScheduleError::SizeOverflow("slice tile extra raw"))?;
+            dma_in = dma_in.saturating_add(ex_raw);
+            lifetimes.push(BufferLifetime {
+                buffer_id: next_id,
+                tensor_id: Some(ex.tensor_id),
+                owner_node: None,
+                name: format!("{op_name}_{}", ex.name_suffix),
+                kind: ex.kind,
+                raw_bytes: ex_raw,
+                aligned_bytes: align_up(ex_raw, align_bytes),
                 start_step: 0,
                 end_step: 0,
                 inplace_alias_of: None,
@@ -2064,7 +2683,7 @@ fn emit_slice_tiled_op(
             lifetimes.push(BufferLifetime {
                 buffer_id: next_id,
                 tensor_id: None,
-                owner_node: None,
+                owner_node: Some(node_id),
                 name: format!("{op_name}_scratch"),
                 kind: BufferKind::OpScratch,
                 raw_bytes: scratch_raw,
@@ -2075,7 +2694,7 @@ fn emit_slice_tiled_op(
             });
         }
 
-        let packed = pack_lifetimes(&lifetimes, align_bytes)?;
+        let packed = pack_lifetimes(&lifetimes, align_bytes, per_tile_budget)?;
         *total_naive_sum = total_naive_sum.saturating_add(packed.naive_sum_bytes);
 
         tiles.push(ScheduledTile {
@@ -2086,8 +2705,9 @@ fn emit_slice_tiled_op(
             n_range: TileRange::new(0, slice_len),
             k_range: TileRange::new(0, slice_len),
             accumulate_partial: false,
+            sram_bank_base_offset: 0,
             peak_sram_bytes: packed.peak_sram_bytes,
-            dma_in_bytes: in_raw.saturating_add(const_param_bytes),
+            dma_in_bytes: dma_in,
             dma_out_bytes: out_raw,
             sram_allocations: packed.allocations,
         });
@@ -2101,6 +2721,7 @@ fn emit_slice_tiled_op(
 #[allow(clippy::too_many_arguments)]
 fn emit_depthwise_conv1d_channel_tiles(
     op_name: &str,
+    node_id: NodeId,
     op_idx: usize,
     input_id: TensorId,
     weight_id: TensorId,
@@ -2111,6 +2732,7 @@ fn emit_depthwise_conv1d_channel_tiles(
     kernel_size: usize,
     inp_dtype: DType,
     wt_dtype: DType,
+    bias_dtype: Option<DType>,
     out_dtype: DType,
     need_accum: bool,
     align_bytes: usize,
@@ -2128,10 +2750,12 @@ fn emit_depthwise_conv1d_channel_tiles(
         let wt_b = TensorShape::nchw(cur_c, 1, 1, kernel_size).ane_padded_bytes(wt_dtype)?;
         let out_b = TensorShape::nchw(out_shape.n, cur_c, out_shape.h, w_out)
             .ane_padded_bytes(out_dtype)?;
-        let bias_b = if bias_id.is_some() {
-            checked_align_up(cur_c.checked_mul(out_dtype.bytes_per_elem())?, align_bytes)?
-        } else {
-            0
+        let bias_b = match (bias_id, bias_dtype) {
+            (Some(_), Some(bd)) => checked_align_up(
+                TensorShape::channel_vec(cur_c).ane_padded_bytes(bd)?,
+                align_bytes,
+            )?,
+            _ => 0,
         };
         let acc_b = if need_accum {
             checked_align_up(
@@ -2220,8 +2844,14 @@ fn emit_depthwise_conv1d_channel_tiles(
 
         let mut next_id = 3u32;
         let mut dma_in = in_raw.saturating_add(wt_raw);
-        if let Some(bid) = bias_id {
-            let bias_raw = cur_c.saturating_mul(out_dtype.bytes_per_elem());
+        if let Some(bid) = bias_id
+            && let Some(bd) = bias_dtype
+        {
+            let bias_raw = TensorShape::channel_vec(cur_c)
+                .ane_padded_bytes(bd)
+                .ok_or(ScheduleError::SizeOverflow("dwconv1d tile bias"))?;
+            let bias_aligned = checked_align_up(bias_raw, align_bytes)
+                .ok_or(ScheduleError::SizeOverflow("dwconv1d tile bias aligned"))?;
             dma_in = dma_in.saturating_add(bias_raw);
             lifetimes.push(BufferLifetime {
                 buffer_id: next_id,
@@ -2230,7 +2860,7 @@ fn emit_depthwise_conv1d_channel_tiles(
                 name: format!("{op_name}_bias_ctile"),
                 kind: BufferKind::Weight,
                 raw_bytes: bias_raw,
-                aligned_bytes: align_up(bias_raw, align_bytes),
+                aligned_bytes: bias_aligned,
                 start_step: 0,
                 end_step: 0,
                 inplace_alias_of: None,
@@ -2242,7 +2872,7 @@ fn emit_depthwise_conv1d_channel_tiles(
             lifetimes.push(BufferLifetime {
                 buffer_id: next_id,
                 tensor_id: None,
-                owner_node: None,
+                owner_node: Some(node_id),
                 name: format!("{op_name}_fp32_accum"),
                 kind: BufferKind::OpScratch,
                 raw_bytes: acc_raw,
@@ -2253,14 +2883,7 @@ fn emit_depthwise_conv1d_channel_tiles(
             });
         }
 
-        let packed = pack_lifetimes(&lifetimes, align_bytes)?;
-        if packed.peak_sram_bytes > per_tile_budget {
-            return Err(ScheduleError::SramBudgetExceeded {
-                required_bytes: packed.peak_sram_bytes,
-                budget_bytes: per_tile_budget,
-                hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
-            });
-        }
+        let packed = pack_lifetimes(&lifetimes, align_bytes, per_tile_budget)?;
         *total_naive_sum = total_naive_sum.saturating_add(packed.naive_sum_bytes);
 
         tiles.push(ScheduledTile {
@@ -2271,6 +2894,7 @@ fn emit_depthwise_conv1d_channel_tiles(
             n_range: TileRange::new(c0, cur_c),
             k_range: TileRange::new(0, kernel_size),
             accumulate_partial: false,
+            sram_bank_base_offset: 0,
             peak_sram_bytes: packed.peak_sram_bytes,
             dma_in_bytes: dma_in,
             dma_out_bytes: out_raw,
@@ -2564,6 +3188,406 @@ mod tests {
             sched.verify_invariants(),
             Err(ScheduleError::NonZeroAgxVram {
                 requested_bytes: 4096
+            })
+        ));
+    }
+
+    #[test]
+    fn verify_invariants_and_sram_allocations_catch_gaps_empty_tiles_and_inverted_lifetimes() {
+        let graph = build_stencil_ane_five_op_block(
+            16,
+            32,
+            64,
+            ActivationKind::Relu,
+            ActivationApprox::ExactFp32,
+        )
+        .unwrap();
+        let valid = schedule_graph(&graph, &SchedulerConfig::m2_h14_safe()).unwrap();
+
+        // 1. Empty tiles rejected.
+        let mut empty_tiles = valid.clone();
+        empty_tiles.tiles.clear();
+        assert!(matches!(
+            empty_tiles.verify_invariants(),
+            Err(ScheduleError::InvalidConfig(_))
+        ));
+
+        // 2. Under-reported report.peak_sram_bytes rejected.
+        let mut under_peak = valid.clone();
+        under_peak.report.peak_sram_bytes = under_peak.tiles[0].peak_sram_bytes.saturating_sub(64);
+        assert!(matches!(
+            under_peak.verify_invariants(),
+            Err(ScheduleError::SramBudgetExceeded { .. })
+        ));
+
+        // 3. Corrupted top-level `self.allocations` overlap caught even when `tiles` untouched.
+        let mut bad_top = valid.clone();
+        if bad_top.allocations.len() >= 2 {
+            let off0 = bad_top.allocations[0].sram_offset;
+            bad_top.allocations[1].sram_offset = off0;
+            bad_top.allocations[1].start_step = bad_top.allocations[0].start_step;
+            bad_top.allocations[1].end_step = bad_top.allocations[0].end_step;
+            bad_top.allocations[1].physical_slot_id =
+                bad_top.allocations[0].physical_slot_id.wrapping_add(77);
+            bad_top.allocations[1].aliased_from = None;
+            assert!(bad_top.verify_invariants().is_err());
+        }
+
+        // 4. Inverted lifetime (start_step > end_step), zero aligned_bytes, aligned < raw, overflow.
+        let base_alloc = SramAllocation {
+            buffer_id: 0,
+            tensor_id: Some(TensorId(0)),
+            owner_node: None,
+            name: "a".to_string(),
+            kind: BufferKind::Activation,
+            sram_offset: 0,
+            raw_bytes: 128,
+            aligned_bytes: 128,
+            start_step: 0,
+            end_step: 1,
+            physical_slot_id: 0,
+            aliased_from: None,
+        };
+        let mut inverted = base_alloc.clone();
+        inverted.start_step = 3;
+        inverted.end_step = 1;
+        assert!(verify_sram_allocations(&[inverted], 512, 64).is_err());
+
+        let mut zero_len = base_alloc.clone();
+        zero_len.raw_bytes = 0;
+        zero_len.aligned_bytes = 0;
+        assert!(verify_sram_allocations(&[zero_len], 512, 64).is_err());
+
+        let mut too_small = base_alloc.clone();
+        too_small.raw_bytes = 256;
+        too_small.aligned_bytes = 128;
+        assert!(verify_sram_allocations(&[too_small], 512, 64).is_err());
+
+        let mut wrap = base_alloc;
+        wrap.sram_offset = usize::MAX & !63usize;
+        wrap.aligned_bytes = 128;
+        assert!(matches!(
+            verify_sram_allocations(&[wrap], H14_HARD_SRAM_LIMIT_BYTES, 64),
+            Err(ScheduleError::SizeOverflow(_))
+        ));
+    }
+
+    #[test]
+    fn strategy1_falls_back_to_per_op_3d_on_positional_weight_residual_add() {
+        // Positional bias [1, 32, 1, 64] has MemoryRole::Weight and dim(W) = 64 > 1.
+        // Under a tight SRAM budget, Strategy 1 must NOT abort with ShapeMismatch;
+        // schedule_graph must fall back cleanly to Strategy 2 (PerOp3d) with explicit rhs tensor_id.
+        let mut b = H14GraphBuilder::new("pos_bias_add");
+        let x = b
+            .input("x", TensorShape::seq_channels(1, 32, 64), DType::Fp16)
+            .unwrap();
+        let pos_bias = b
+            .weight("pos_bias", TensorShape::seq_channels(1, 32, 64), DType::Fp16, None)
+            .unwrap();
+        let y = b
+            .residual_add("add_pos", x, pos_bias, 1.0, 1.0, false, DType::Fp16)
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+
+        let sched = schedule_graph(&g, &SchedulerConfig::with_sram_budget(2048))
+            .expect("must fall back cleanly to PerOp3d");
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(sched.tiles.len() >= 2);
+        for t in &sched.tiles {
+            let lhs_a = t.sram_allocations.iter().find(|a| a.tensor_id == Some(x)).unwrap();
+            let rhs_a = t
+                .sram_allocations
+                .iter()
+                .find(|a| a.tensor_id == Some(pos_bias))
+                .unwrap();
+            assert_ne!(lhs_a.sram_offset, rhs_a.sram_offset);
+            // dma_in_bytes must include BOTH lhs and rhs bytes.
+            assert!(t.dma_in_bytes >= lhs_a.raw_bytes + rhs_a.raw_bytes);
+        }
+    }
+
+    #[test]
+    fn k_split_accum_pinned_across_tail_and_mixed_dtype_bias_layernorm_sized_exactly() {
+        // 1. K-split MatMul with K=100 (splits 48+48+4, forcing tail cur_k < tk) + Fp32 bias
+        // on Int8 activations. Weight alone is 64 * 128 = 8192 B > 4096 B so Strategy 1 cannot fit,
+        // forcing Strategy 2 (PerOp3d) with cur_n=32 where Fp32 bias needs 128 B (> 64 B for Int8).
+        let mut b = H14GraphBuilder::new("mixed_ksplit_mm");
+        let x = b
+            .input("x", TensorShape::matrix2d(4, 100), DType::Int8)
+            .unwrap();
+        let w = b
+            .weight("w", TensorShape::matrix2d(64, 100), DType::Int8, None)
+            .unwrap();
+        let bias = b
+            .weight("bias_f32", TensorShape::channel_vec(64), DType::Fp32, None)
+            .unwrap();
+        let y = b
+            .matmul("mm", x, w, Some(bias), true, 1.0, DType::Int8)
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+
+        let mut sched = schedule_graph(&g, &SchedulerConfig::with_sram_budget(4096))
+            .expect("schedule mixed K-split matmul");
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(sched.tiles.iter().any(|t| t.accumulate_partial));
+
+        // Verify fp32_accum stays pinned at offset 0 on every K-tile and Fp32 bias slot == 128 B.
+        for t in &sched.tiles {
+            let acc = t
+                .sram_allocations
+                .iter()
+                .find(|a| a.kind == BufferKind::OpScratch)
+                .expect("persistent accum present");
+            assert_eq!(acc.sram_offset, 0);
+            if t.k_range.end() == 100 {
+                let b_alloc = t
+                    .sram_allocations
+                    .iter()
+                    .find(|a| a.tensor_id == Some(bias))
+                    .expect("final K-tile has bias allocation");
+                let expected_min = TensorShape::channel_vec(t.n_range.len)
+                    .ane_padded_bytes(DType::Fp32)
+                    .unwrap();
+                assert_eq!(expected_min, 128);
+                assert!(b_alloc.aligned_bytes >= expected_min);
+            } else {
+                assert!(
+                    t.sram_allocations.iter().all(|a| a.tensor_id != Some(bias)),
+                    "non-last K-tile must not allocate bias"
+                );
+            }
+        }
+
+        // Tampering accumulator offset on a partial K-tile must fail verify_invariants!
+        if let Some(partial_tile) = sched.tiles.iter_mut().find(|t| t.accumulate_partial) {
+            for a in &mut partial_tile.sram_allocations {
+                if a.kind == BufferKind::OpScratch {
+                    a.sram_offset = 64;
+                } else {
+                    a.sram_offset += 1024;
+                }
+            }
+            partial_tile.peak_sram_bytes += 1024;
+            assert!(sched.verify_invariants().is_err());
+        }
+
+        // 2. Mixed-dtype PerOp3d LayerNorm (Int8 activation + Fp32 gamma & beta).
+        // Normalize along W=64 with H=1 so Strategy 1 cannot slice W or H, forcing PerOp3d!
+        let mut lb = H14GraphBuilder::new("mixed_ln_per_op");
+        let lx = lb
+            .input("lx", TensorShape::seq_channels(1, 32, 64), DType::Int8)
+            .unwrap();
+        let gamma = lb
+            .weight("gamma_f32", TensorShape::channel_vec(64), DType::Fp32, None)
+            .unwrap();
+        let beta = lb
+            .weight("beta_f32", TensorShape::channel_vec(64), DType::Fp32, None)
+            .unwrap();
+        let ly = lb
+            .layer_norm("ln", lx, Some(gamma), Some(beta), TensorAxis::W, 1e-5, false, DType::Int8)
+            .unwrap();
+        lb.mark_output(ly).unwrap();
+        let lg = lb.build().unwrap();
+
+        let lsched = schedule_graph(&lg, &SchedulerConfig::with_sram_budget(2048))
+            .expect("schedule mixed LayerNorm");
+        assert_eq!(lsched.strategy, TileStrategy::PerOp3d);
+        let expected_param_bytes = TensorShape::channel_vec(64)
+            .ane_padded_bytes(DType::Fp32)
+            .unwrap();
+        for t in &lsched.tiles {
+            let g_alloc = t
+                .sram_allocations
+                .iter()
+                .find(|a| a.tensor_id == Some(gamma))
+                .expect("explicit gamma allocation");
+            let b_alloc = t
+                .sram_allocations
+                .iter()
+                .find(|a| a.tensor_id == Some(beta))
+                .expect("explicit beta allocation");
+            assert_ne!(g_alloc.sram_offset, b_alloc.sram_offset);
+            assert!(g_alloc.aligned_bytes >= expected_param_bytes);
+            assert!(b_alloc.aligned_bytes >= expected_param_bytes);
+        }
+    }
+
+    #[test]
+    fn double_buffered_pingpong_assigns_disjoint_bank_base_offsets() {
+        let graph = build_stencil_ane_five_op_block(
+            512,
+            64,
+            128,
+            ActivationKind::Silu,
+            ActivationApprox::PolyTanh,
+        )
+        .unwrap();
+        let mut cfg = SchedulerConfig::with_sram_budget(128 * 1024);
+        cfg.double_buffer_pingpong = true;
+        let sched = schedule_graph(&graph, &cfg).unwrap();
+        assert!(sched.tiles.len() >= 2);
+        let bank1 = cfg.per_tile_sram_budget();
+        for (i, t) in sched.tiles.iter().enumerate() {
+            let expected = if i % 2 == 1 { bank1 } else { 0 };
+            assert_eq!(t.sram_bank_base_offset, expected);
+            assert!(t.sram_bank_base_offset + t.peak_sram_bytes <= cfg.sram_budget_bytes);
+        }
+    }
+
+    #[test]
+    fn over_32mib_spatial_probe_shrinks_cleanly_and_hard_sram_verifier_remains_strict() {
+        // 1. Untiled activation chain > 64 MiB (32 MiB input + 32 MiB output = 64 MiB):
+        //    first Strategy 1 candidate (W/2) is STILL 32 MiB (> 30 MiB budget) and W/2 of a
+        //    96 MiB activation pair is 48 MiB (> 32 MiB hard limit), proving Strategy 1 continues
+        //    shrinking past >32 MiB intermediate candidates instead of aborting early.
+        let mut b = H14GraphBuilder::new("huge_activation_spatial_shrink");
+        let x = b
+            .input("x", TensorShape::seq_channels(1, 2048, 12288), DType::Fp16) // 48 MiB
+            .unwrap();
+        let y = b
+            .silu("silu", x, ActivationApprox::ExactFp32, DType::Fp16)
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let graph = b.build().unwrap();
+
+        let cfg = SchedulerConfig::m2_h14_safe(); // 30 MiB budget
+        let sched = schedule_graph(&graph, &cfg).expect("Strategy 1 shrinks past >32 MiB W/2");
+        assert_eq!(sched.strategy, TileStrategy::FusedSpatial(TensorAxis::W));
+        assert!(sched.fits_within_32mib_zero_vram());
+        assert!(sched.report.peak_sram_bytes <= H14_DEFAULT_SRAM_BUDGET_BYTES);
+        assert!(sched.tiles.len() >= 4);
+
+        // 2. With allow_tiling = false, the >32 MiB graph must fail with exact budget_bytes.
+        let mut no_tile = cfg;
+        no_tile.allow_tiling = false;
+        let err = schedule_graph(&graph, &no_tile).expect_err("must reject when tiling disabled");
+        assert!(matches!(
+            err,
+            ScheduleError::SramBudgetExceeded {
+                required_bytes,
+                budget_bytes,
+                hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+            } if required_bytes > H14_HARD_SRAM_LIMIT_BYTES
+                && budget_bytes == H14_DEFAULT_SRAM_BUDGET_BYTES
+        ));
+
+        // 3. Direct verify_sram_allocations still strictly rejects >32 MiB allocations.
+        let over_32mib = SramAllocation {
+            buffer_id: 0,
+            tensor_id: Some(TensorId(0)),
+            owner_node: None,
+            name: "over_32mib".to_string(),
+            kind: BufferKind::Activation,
+            sram_offset: 0,
+            raw_bytes: H14_HARD_SRAM_LIMIT_BYTES + 64,
+            aligned_bytes: H14_HARD_SRAM_LIMIT_BYTES + 64,
+            start_step: 0,
+            end_step: 0,
+            physical_slot_id: 0,
+            aliased_from: None,
+        };
+        assert!(matches!(
+            verify_sram_allocations(&[over_32mib], H14_HARD_SRAM_LIMIT_BYTES + 64, 64),
+            Err(ScheduleError::SramBudgetExceeded {
+                hard_limit_bytes: H14_HARD_SRAM_LIMIT_BYTES,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn self_operand_per_op_3d_matmul_disambiguates_src0_src1_and_widening_inplace_blocked() {
+        // 1. Self-operand X @ X^T under 8 KiB budget forces PerOp3d; Src0 and Src1 MUST resolve
+        //    to distinct non-overlapping tile buffers via `allocation_for_operand`.
+        let mut b = H14GraphBuilder::new("self_matmul_x_xt");
+        let x = b
+            .input("x", TensorShape::matrix2d(64, 64), DType::Fp16)
+            .unwrap();
+        let y = b.matmul("x_xt", x, x, None, true, 1.0, DType::Fp16).unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+
+        let sched = schedule_graph(&g, &SchedulerConfig::with_sram_budget(8192))
+            .expect("schedule self-operand X @ X^T");
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(sched.tiles.len() >= 2);
+        for t in &sched.tiles {
+            let s0 = t
+                .allocation_for_operand(sched.strategy, OpOpcode::MatMulConv1x1, OperandSlot::Src0, x)
+                .expect("src0 tile alloc");
+            let s1 = t
+                .allocation_for_operand(sched.strategy, OpOpcode::MatMulConv1x1, OperandSlot::Src1, x)
+                .expect("src1 tile alloc");
+            let dst = t
+                .allocation_for_operand(sched.strategy, OpOpcode::MatMulConv1x1, OperandSlot::Dst, y)
+                .expect("dst tile alloc");
+            assert_ne!(s0.buffer_id, s1.buffer_id);
+            assert_ne!(s0.sram_offset, s1.sram_offset);
+            assert_ne!(dst.sram_offset, s0.sram_offset);
+            assert_ne!(dst.sram_offset, s1.sram_offset);
+        }
+
+        // 2. Mixed-dtype widening Activation ([1,1,1,16] Int8 -> Fp32, both 64 B padded)
+        //    MUST NOT grant `inplace_alias_of` (writing Fp32 out[0] would clobber unread Int8 in[1..]).
+        let mut wb = H14GraphBuilder::new("mixed_dtype_widening_act");
+        let wx = wb
+            .input("wx", TensorShape::nchw(1, 1, 1, 16), DType::Int8)
+            .unwrap();
+        let mid = wb.relu("r0_i8", wx, DType::Int8).unwrap();
+        let wide = wb.relu("r1_widen_f32", mid, DType::Fp32).unwrap();
+        wb.mark_output(wide).unwrap();
+        let wg = wb.build().unwrap();
+
+        let wlifetimes = analyze_lifetimes(&wg, &SchedulerConfig::m2_h14_safe()).unwrap();
+        let wide_life = wlifetimes
+            .iter()
+            .find(|l| l.tensor_id == Some(wide))
+            .expect("wide output lifetime");
+        assert_eq!(
+            wide_life.inplace_alias_of, None,
+            "widening Int8 -> Fp32 activation must never alias in-place"
+        );
+
+        // 3. Sweep-line verifier MUST reject shifted partial alias overlaps even when
+        //    physical_slot_id, aliased_from, and a.end_step == b.start_step match.
+        let shifted_alias = vec![
+            SramAllocation {
+                buffer_id: 0,
+                tensor_id: Some(TensorId(0)),
+                owner_node: None,
+                name: "in_act".to_string(),
+                kind: BufferKind::Activation,
+                sram_offset: 0,
+                raw_bytes: 128,
+                aligned_bytes: 128,
+                start_step: 0,
+                end_step: 1,
+                physical_slot_id: 7,
+                aliased_from: None,
+            },
+            SramAllocation {
+                buffer_id: 1,
+                tensor_id: Some(TensorId(1)),
+                owner_node: None,
+                name: "shifted_out".to_string(),
+                kind: BufferKind::Activation,
+                sram_offset: 64, // shifted by +64 B -> partial overlap [64..128)!
+                raw_bytes: 128,
+                aligned_bytes: 128,
+                start_step: 1,
+                end_step: 2,
+                physical_slot_id: 7,
+                aliased_from: Some(0),
+            },
+        ];
+        assert!(matches!(
+            verify_sram_allocations(&shifted_alias, 512, 64),
+            Err(ScheduleError::OverlapDetected {
+                buf_a: 0,
+                buf_b: 1,
+                ..
             })
         ));
     }

@@ -1,12 +1,14 @@
 /*
  * Parity verifier for crates/ane-abi/src/lib.rs against live ARM64 Linux 7.3
  * DRM ANE headers (/lib/modules/$(uname -r)/build/include/uapi/drm/ane_accel.h)
- * plus udmabuf and dma-buf UAPI headers.
+ * or the portable sanitized UAPI fixture (fixture/drm/ane_accel.h), plus
+ * udmabuf and dma-buf UAPI headers.
  *
- * Build & run (with or without explicit -idirafter for the live kernel UAPI tree):
+ * Build & run against live kernel headers (when present):
  *   gcc -Wall -Wextra -Werror \
  *       -idirafter /lib/modules/$(uname -r)/build/include/uapi \
  *       crates/ane-abi/tests/ane_layout.c -o ane_layout && ./ane_layout
+ * Build & run portably against the sanitized UAPI fixture:
  *   gcc -Wall -Wextra -Werror \
  *       crates/ane-abi/tests/ane_layout.c -o ane_layout && ./ane_layout
  */
@@ -18,6 +20,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/utsname.h>
+#include <unistd.h>
 
 /* Allow direct compilation against un-sanitized kernel uapi headers. */
 #ifndef __user
@@ -27,10 +30,10 @@
 #if defined(__has_include)
 #  if __has_include(<drm/ane_accel.h>)
 #    include <drm/ane_accel.h>
-#  elif __has_include("/lib/modules/7.3.0-11-1-ARCH/build/include/uapi/drm/ane_accel.h")
-#    include "/lib/modules/7.3.0-11-1-ARCH/build/include/uapi/drm/ane_accel.h"
+#  elif __has_include("fixture/drm/ane_accel.h")
+#    include "fixture/drm/ane_accel.h"
 #  else
-#    error "Cannot locate live drm/ane_accel.h; pass -idirafter /lib/modules/$(uname -r)/build/include/uapi"
+#    error "Cannot locate drm/ane_accel.h or fixture/drm/ane_accel.h; pass -idirafter /lib/modules/$(uname -r)/build/include/uapi"
 #  endif
 #else
 #  include <drm/ane_accel.h>
@@ -128,6 +131,26 @@ static void check_live_kernel_ane_header(void) {
     snprintf(path, sizeof(path),
              "/lib/modules/%s/build/include/uapi/drm/ane_accel.h", uts.release);
 
+    const char *header_path = path;
+    if (access(header_path, R_OK) != 0) {
+        if (getenv("OPEN_H14_REQUIRE_LIVE_KERNEL_HEADER") != NULL) {
+            fprintf(stderr, "DIFF: required live kernel header %s is not readable\n", path);
+            g_diffs++;
+            return;
+        }
+        if (access("crates/ane-abi/tests/fixture/drm/ane_accel.h", R_OK) == 0) {
+            header_path = "crates/ane-abi/tests/fixture/drm/ane_accel.h";
+        } else if (access("fixture/drm/ane_accel.h", R_OK) == 0) {
+            header_path = "fixture/drm/ane_accel.h";
+        } else {
+            fprintf(stderr, "ane_layout: live kernel header %s absent; skipping header text scan\n",
+                    path);
+            return;
+        }
+        printf("ane_layout: live kernel header %s absent; checking fixture %s\n",
+               path, header_path);
+    }
+
     struct {
         const char *macro;
         uint64_t expected;
@@ -154,12 +177,12 @@ static void check_live_kernel_ane_header(void) {
 
     for (size_t i = 0; i < sizeof(live_defs) / sizeof(live_defs[0]); i++) {
         uint64_t val = 0;
-        int rc = parse_define_u64(path, live_defs[i].macro, &val);
+        int rc = parse_define_u64(header_path, live_defs[i].macro, &val);
         if (rc == 0) {
             check_eq_u64(live_defs[i].macro, val, live_defs[i].expected);
         } else {
-            fprintf(stderr, "DIFF: could not read %s from live %s (rc=%d)\n",
-                    live_defs[i].macro, path, rc);
+            fprintf(stderr, "DIFF: could not read %s from %s (rc=%d)\n",
+                    live_defs[i].macro, header_path, rc);
             g_diffs++;
         }
     }

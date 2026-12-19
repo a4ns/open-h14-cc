@@ -24,7 +24,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ane_abi::{H14_SRAM_BYTES, M2_PAGE_SIZE};
 
@@ -35,11 +35,16 @@ use crate::h14_ir::{
     SoftmaxOp, TensorAxis, TensorId, TensorShape, align_up, deterministic_weights_f32,
     eval_activation_scalar, eval_graph, f16_bits_to_f32, f32_to_f16_bits, quantize_f32_to_f16,
 };
-use crate::hwx_emit::{DecodedHwx, EmitConfig, HwxError, compile_and_emit, decode_hwx};
+use crate::hwx_emit::{
+    DecodedHwx, EmitConfig, H14TaskDescriptor, HWX_NO_ID, HwxError, HwxTensorRecord,
+    HwxWeightBlob, PROP_FLAG_DOUBLE_BUFFER_PINGPONG, compile_and_emit, decode_hwx,
+    td_operand_sram_spans_with_map,
+};
 use crate::stencil_gate::{DifferentialMetrics, compute_differential_metrics};
 use crate::tile_scheduler::{
-    BufferKind, H14_HARD_SRAM_LIMIT_BYTES, ScheduleError, ScheduledTile, SchedulerConfig,
-    SramAllocation, TileSchedule, TileStrategy, schedule_graph, verify_sram_allocations,
+    BufferKind, H14_HARD_SRAM_LIMIT_BYTES, OperandSlot, ScheduleError, ScheduledTile,
+    SchedulerConfig, SramAllocation, SramSpanRecord, TileRange, TileSchedule, TileStrategy,
+    schedule_graph, verify_sram_allocations, verify_sram_span_records,
 };
 
 // ============================================================================
@@ -48,6 +53,12 @@ use crate::tile_scheduler::{
 
 /// Hard Apple M2 H14G on-chip SRAM capacity (`32 MiB`).
 pub const H14_SIM_SRAM_BYTES: usize = H14_SRAM_BYTES;
+
+/// Maximum elements per simulated tensor (`16,777,216` `f32` = `64 MiB`).
+pub const H14_SIM_MAX_TENSOR_ELEMENTS: usize = 16 * 1024 * 1024;
+
+/// Maximum cumulative simulated Host-BO `f32` bytes across all graph tensors (`256 MiB`).
+pub const H14_SIM_MAX_TOTAL_HOST_BO_BYTES: usize = 256 * 1024 * 1024;
 
 /// Apple M2 Air (fanless J415) H14G ANE active power envelope ceiling (`3.5 W`).
 pub const H14_MAX_ACTIVE_POWER_W: f64 = 3.5;
@@ -182,13 +193,15 @@ impl H14RooflineModel {
             + (total_dma_bytes as f64) * self.pj_per_dma_byte
             + (total_sram_rw as f64) * self.pj_per_sram_byte;
 
-        // Average active power during kernel execution + DART boundary, capped at H14G TDP envelope.
+        // Uncapped active power during kernel execution + DART boundary (never clamped before
+        // checking the thermal/power envelope so real violations are accurately reported).
         let active_window_s = (total_latency_us.max(1.0)) * 1e-6;
         let dynamic_power_w = (dynamic_energy_pj * 1e-12) / active_window_s;
-        let estimated_active_power_w =
-            (self.static_active_power_w + dynamic_power_w).min(self.max_active_power_w);
-        // W * us = uJ.
-        let energy_per_run_uj = estimated_active_power_w * total_latency_us;
+        let uncapped_power_w = self.static_active_power_w + dynamic_power_w;
+        // Exact energy per run (uJ): static_W * latency_us + dynamic_pJ * 1e-6.
+        let energy_per_run_uj =
+            self.static_active_power_w * total_latency_us + dynamic_energy_pj * 1e-6;
+        let power_limit_w = self.max_active_power_w.min(H14_MAX_ACTIVE_POWER_W);
         let achieved_tflops = if total_latency_us > 0.0 {
             (total_ops as f64) / (total_latency_us * 1_000_000.0)
         } else {
@@ -205,9 +218,9 @@ impl H14RooflineModel {
             operational_intensity_ops_per_byte,
             achieved_tflops,
             bottleneck,
-            estimated_active_power_w,
+            estimated_active_power_w: uncapped_power_w,
             energy_per_run_uj,
-            within_power_envelope: estimated_active_power_w <= H14_MAX_ACTIVE_POWER_W,
+            within_power_envelope: uncapped_power_w <= power_limit_w,
         }
     }
 }
@@ -387,6 +400,7 @@ impl From<HwxError> for SimError {
 #[derive(Debug, Clone)]
 pub struct H14SramModel {
     capacity_bytes: usize,
+    bank_window: Option<(usize, usize)>,
     mem: Vec<u8>,
     peak_sram_bytes: usize,
     counters: SimMetricsCounters,
@@ -404,6 +418,7 @@ impl H14SramModel {
         }
         Ok(Self {
             capacity_bytes,
+            bank_window: None,
             mem: Vec::new(),
             peak_sram_bytes: 0,
             counters: SimMetricsCounters::default(),
@@ -415,10 +430,40 @@ impl H14SramModel {
     pub fn m2_h14_32mib() -> Self {
         Self {
             capacity_bytes: H14_SIM_SRAM_BYTES,
+            bank_window: None,
             mem: Vec::new(),
             peak_sram_bytes: 0,
             counters: SimMetricsCounters::default(),
         }
+    }
+
+    /// Restrict subsequent SRAM reads/writes to the active bank window `[base, base + len)`.
+    pub fn set_bank_window(&mut self, base: usize, len: usize) -> Result<(), SimError> {
+        if !base.is_multiple_of(H14_SRAM_ALIGN_BYTES) {
+            return Err(SimError::SramAlignmentViolation {
+                offset: base,
+                align: H14_SRAM_ALIGN_BYTES,
+            });
+        }
+        let end = base.checked_add(len).ok_or(SimError::SramOutOfBounds {
+            offset: base,
+            len,
+            capacity: self.capacity_bytes,
+        })?;
+        if len == 0 || end > self.capacity_bytes {
+            return Err(SimError::SramOutOfBounds {
+                offset: base,
+                len,
+                capacity: self.capacity_bytes,
+            });
+        }
+        self.bank_window = Some((base, end));
+        Ok(())
+    }
+
+    /// Clear any active bank window restriction.
+    pub fn clear_bank_window(&mut self) {
+        self.bank_window = None;
     }
 
     /// Configured SRAM ceiling in bytes (`<= 32 MiB`).
@@ -439,6 +484,21 @@ impl H14SramModel {
         self.counters
     }
 
+    fn check_alloc_fit(
+        offset: usize,
+        required_bytes: usize,
+        alloc_aligned_bytes: usize,
+    ) -> Result<(), SimError> {
+        if required_bytes > alloc_aligned_bytes {
+            return Err(SimError::SramOutOfBounds {
+                offset,
+                len: required_bytes,
+                capacity: alloc_aligned_bytes,
+            });
+        }
+        Ok(())
+    }
+
     fn check_and_grow(&mut self, offset: usize, len: usize) -> Result<usize, SimError> {
         if !offset.is_multiple_of(H14_SRAM_ALIGN_BYTES) {
             return Err(SimError::SramAlignmentViolation {
@@ -456,6 +516,15 @@ impl H14SramModel {
                 offset,
                 len,
                 capacity: self.capacity_bytes,
+            });
+        }
+        if let Some((win_base, win_end)) = self.bank_window
+            && (offset < win_base || end > win_end)
+        {
+            return Err(SimError::SramOutOfBounds {
+                offset,
+                len,
+                capacity: win_end,
             });
         }
         if end > self.mem.len() {
@@ -486,18 +555,29 @@ impl H14SramModel {
                 capacity: self.capacity_bytes,
             });
         }
+        if let Some((win_base, win_end)) = self.bank_window
+            && (offset < win_base || end > win_end)
+        {
+            return Err(SimError::SramOutOfBounds {
+                offset,
+                len,
+                capacity: win_end,
+            });
+        }
         Ok(end)
     }
 
-    /// DMA-load a tensor from Host BO (`AneHostBo`) into H14G SRAM at `offset`.
+    /// DMA-load a tensor from Host BO (`AneHostBo`) into H14G SRAM at `offset`,
+    /// enforcing that `shape.ane_padded_bytes(dtype) <= alloc_aligned_bytes`.
     pub fn dma_load_tensor(
         &mut self,
         offset: usize,
+        alloc_aligned_bytes: usize,
         shape: TensorShape,
         dtype: DType,
         values: &[f32],
     ) -> Result<usize, SimError> {
-        let written = self.write_tensor(offset, shape, dtype, values)?;
+        let written = self.write_tensor(offset, alloc_aligned_bytes, shape, dtype, values)?;
         self.counters.total_dma_in_bytes = self
             .counters
             .total_dma_in_bytes
@@ -505,10 +585,13 @@ impl H14SramModel {
         Ok(written)
     }
 
-    /// Write a tensor into H14G SRAM at `offset` in native `64 B` row-strided format.
+    /// Write a tensor into H14G SRAM at `offset` in native `64 B` row-strided format,
+    /// enforcing that `padded_bytes <= alloc_aligned_bytes` so mixed-dtype writes cannot overrun
+    /// into adjacent live buffers.
     pub fn write_tensor(
         &mut self,
         offset: usize,
+        alloc_aligned_bytes: usize,
         shape: TensorShape,
         dtype: DType,
         values: &[f32],
@@ -526,6 +609,7 @@ impl H14SramModel {
         let padded_bytes = shape
             .ane_padded_bytes(dtype)
             .ok_or_else(|| SimError::ShapeMismatch("ane_padded_bytes overflow".to_string()))?;
+        Self::check_alloc_fit(offset, padded_bytes, alloc_aligned_bytes)?;
         let end = self.check_and_grow(offset, padded_bytes)?;
         // Clear padded span so alignment tail bytes remain deterministic zero.
         self.mem[offset..end].fill(0);
@@ -565,10 +649,12 @@ impl H14SramModel {
         Ok(padded_bytes)
     }
 
-    /// Read a tensor out of H14G SRAM at `offset`, decoding exact binary16/INT8/FP32 values.
+    /// Read a tensor out of H14G SRAM at `offset`, decoding exact binary16/INT8/FP32 values
+    /// while enforcing `padded_bytes <= alloc_aligned_bytes`.
     pub fn read_tensor(
         &mut self,
         offset: usize,
+        alloc_aligned_bytes: usize,
         shape: TensorShape,
         dtype: DType,
     ) -> Result<Vec<f32>, SimError> {
@@ -578,6 +664,7 @@ impl H14SramModel {
         let padded_bytes = shape
             .ane_padded_bytes(dtype)
             .ok_or_else(|| SimError::ShapeMismatch("ane_padded_bytes overflow".to_string()))?;
+        Self::check_alloc_fit(offset, padded_bytes, alloc_aligned_bytes)?;
         let end = self.check_read_span(offset, padded_bytes)?;
         if end > self.mem.len() {
             self.mem.resize(end, 0);
@@ -620,17 +707,19 @@ impl H14SramModel {
         Ok(out)
     }
 
-    /// DMA-store a tensor from H14G SRAM at `offset` back to Host BO (`AneHostBo`).
+    /// DMA-store a tensor from H14G SRAM at `offset` back to Host BO (`AneHostBo`),
+    /// enforcing `padded_bytes <= alloc_aligned_bytes`.
     pub fn dma_store_tensor(
         &mut self,
         offset: usize,
+        alloc_aligned_bytes: usize,
         shape: TensorShape,
         dtype: DType,
     ) -> Result<Vec<f32>, SimError> {
         let padded_bytes = shape
             .ane_padded_bytes(dtype)
             .ok_or_else(|| SimError::ShapeMismatch("ane_padded_bytes overflow".to_string()))?;
-        let out = self.read_tensor(offset, shape, dtype)?;
+        let out = self.read_tensor(offset, alloc_aligned_bytes, shape, dtype)?;
         self.counters.total_dma_out_bytes = self
             .counters
             .total_dma_out_bytes
@@ -657,9 +746,15 @@ impl H14SramModel {
     }
 
     /// Write raw `f32` values into an SRAM scratchpad slot (e.g. FP32 tile accumulator).
-    pub fn write_scratch_f32(&mut self, offset: usize, values: &[f32]) -> Result<(), SimError> {
+    pub fn write_scratch_f32(
+        &mut self,
+        offset: usize,
+        alloc_aligned_bytes: usize,
+        values: &[f32],
+    ) -> Result<(), SimError> {
         let raw_bytes = values.len().saturating_mul(4);
         let aligned = align_up(raw_bytes, H14_SRAM_ALIGN_BYTES);
+        Self::check_alloc_fit(offset, aligned, alloc_aligned_bytes)?;
         let end = self.check_and_grow(offset, aligned)?;
         self.mem[offset..end].fill(0);
         for (i, &v) in values.iter().enumerate() {
@@ -674,9 +769,15 @@ impl H14SramModel {
     }
 
     /// Read raw `f32` values back from an SRAM scratchpad slot.
-    pub fn read_scratch_f32(&mut self, offset: usize, count: usize) -> Result<Vec<f32>, SimError> {
+    pub fn read_scratch_f32(
+        &mut self,
+        offset: usize,
+        alloc_aligned_bytes: usize,
+        count: usize,
+    ) -> Result<Vec<f32>, SimError> {
         let raw_bytes = count.saturating_mul(4);
         let aligned = align_up(raw_bytes, H14_SRAM_ALIGN_BYTES);
+        Self::check_alloc_fit(offset, aligned, alloc_aligned_bytes)?;
         let end = self.check_read_span(offset, aligned)?;
         if end > self.mem.len() {
             self.mem.resize(end, 0);
@@ -685,6 +786,60 @@ impl H14SramModel {
         for i in 0..count {
             let p = offset + i * 4;
             out.push(f32::from_le_bytes([
+                self.mem[p],
+                self.mem[p + 1],
+                self.mem[p + 2],
+                self.mem[p + 3],
+            ]));
+        }
+        self.counters.total_sram_read_bytes = self
+            .counters
+            .total_sram_read_bytes
+            .saturating_add(aligned as u64);
+        Ok(out)
+    }
+
+    /// Write raw `i32` values into an SRAM scratchpad slot (exact INT8 K-split accumulator).
+    pub fn write_scratch_i32(
+        &mut self,
+        offset: usize,
+        alloc_aligned_bytes: usize,
+        values: &[i32],
+    ) -> Result<(), SimError> {
+        let raw_bytes = values.len().saturating_mul(4);
+        let aligned = align_up(raw_bytes, H14_SRAM_ALIGN_BYTES);
+        Self::check_alloc_fit(offset, aligned, alloc_aligned_bytes)?;
+        let end = self.check_and_grow(offset, aligned)?;
+        self.mem[offset..end].fill(0);
+        for (i, &v) in values.iter().enumerate() {
+            let p = offset + i * 4;
+            self.mem[p..p + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        self.counters.total_sram_write_bytes = self
+            .counters
+            .total_sram_write_bytes
+            .saturating_add(aligned as u64);
+        Ok(())
+    }
+
+    /// Read raw `i32` values back from an SRAM scratchpad slot (exact INT8 K-split accumulator).
+    pub fn read_scratch_i32(
+        &mut self,
+        offset: usize,
+        alloc_aligned_bytes: usize,
+        count: usize,
+    ) -> Result<Vec<i32>, SimError> {
+        let raw_bytes = count.saturating_mul(4);
+        let aligned = align_up(raw_bytes, H14_SRAM_ALIGN_BYTES);
+        Self::check_alloc_fit(offset, aligned, alloc_aligned_bytes)?;
+        let end = self.check_read_span(offset, aligned)?;
+        if end > self.mem.len() {
+            self.mem.resize(end, 0);
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let p = offset + i * 4;
+            out.push(i32::from_le_bytes([
                 self.mem[p],
                 self.mem[p + 1],
                 self.mem[p + 2],
@@ -787,12 +942,245 @@ pub fn simulate_scheduled_graph(
     )
 }
 
-/// Execute a decoded, CRC-verified [`DecodedHwx`] binary directly on the `32 MiB` SRAM simulator.
+#[derive(Debug, Clone, Copy)]
+struct TensorMeta {
+    shape: TensorShape,
+    dtype: DType,
+    role: MemoryRole,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TileSramBindings {
+    tile_index: usize,
+    m_range: TileRange,
+    n_range: TileRange,
+    k_range: TileRange,
+    accumulate_partial: bool,
+    src0: (usize, usize),
+    src1: Option<(usize, usize)>,
+    src2: Option<(usize, usize)>,
+    dst: (usize, usize),
+    scratch: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveKAccum {
+    node_id: NodeId,
+    m_range: TileRange,
+    n_range: TileRange,
+    next_k_start: usize,
+    phys_sram_offset: usize,
+    aligned_bytes: usize,
+    is_int8: bool,
+}
+
+fn checked_sim_numel(shape: TensorShape, ctx: &str) -> Result<usize, SimError> {
+    if !shape.is_valid() {
+        return Err(SimError::ShapeMismatch(format!(
+            "{ctx}: invalid zero dimension in {:?}",
+            shape.dims()
+        )));
+    }
+    let numel = shape
+        .numel()
+        .ok_or_else(|| SimError::ShapeMismatch(format!("{ctx}: tensor numel overflow")))?;
+    if numel > H14_SIM_MAX_TENSOR_ELEMENTS {
+        return Err(SimError::ShapeMismatch(format!(
+            "{ctx}: tensor numel {numel} exceeds simulator cap {H14_SIM_MAX_TENSOR_ELEMENTS}"
+        )));
+    }
+    Ok(numel)
+}
+
+fn checked_sim_elem_count(count: usize, ctx: &str) -> Result<usize, SimError> {
+    if count == 0 || count > H14_SIM_MAX_TENSOR_ELEMENTS {
+        return Err(SimError::ShapeMismatch(format!(
+            "{ctx}: element count {count} outside 1..={H14_SIM_MAX_TENSOR_ELEMENTS}"
+        )));
+    }
+    Ok(count)
+}
+
+fn checked_tile_range(
+    start: usize,
+    len: usize,
+    limit: usize,
+    tile_index: usize,
+    axis_label: &str,
+) -> Result<usize, SimError> {
+    if len == 0 {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {tile_index} has zero {axis_label} length"
+        )));
+    }
+    let end = start.checked_add(len).ok_or_else(|| {
+        SimError::ShapeMismatch(format!("tile {tile_index} {axis_label} range overflow"))
+    })?;
+    if end > limit {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {tile_index} {axis_label} range {start}..{end} exceeds extent {limit}"
+        )));
+    }
+    Ok(end)
+}
+
+struct MatMulTileDims {
+    batch: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+}
+
+fn matmul_dims_from_meta(
+    op: &MatMulConv1x1Op,
+    inp_shape: TensorShape,
+    wt_shape: TensorShape,
+    out_shape: TensorShape,
+) -> Result<MatMulTileDims, SimError> {
+    match op.form {
+        MatMulForm::Conv1x1 => Ok(MatMulTileDims {
+            batch: inp_shape.n,
+            m: inp_shape
+                .h
+                .checked_mul(inp_shape.w)
+                .ok_or_else(|| SimError::ShapeMismatch("conv1x1 spatial overflow".to_string()))?,
+            n: wt_shape.n,
+            k: inp_shape.c,
+        }),
+        MatMulForm::MatMul => Ok(MatMulTileDims {
+            batch: inp_shape
+                .n
+                .checked_mul(inp_shape.c)
+                .ok_or_else(|| SimError::ShapeMismatch("matmul batch overflow".to_string()))?,
+            m: inp_shape.h,
+            n: out_shape.w,
+            k: inp_shape.w,
+        }),
+    }
+}
+
+fn graph_tensor_meta_map(graph: &H14Graph) -> BTreeMap<TensorId, TensorMeta> {
+    graph
+        .tensors
+        .iter()
+        .map(|t| {
+            (
+                t.id,
+                TensorMeta {
+                    shape: t.shape,
+                    dtype: t.dtype,
+                    role: t.role,
+                },
+            )
+        })
+        .collect()
+}
+
+fn unpack_hwx_weight_blob(blob: &HwxWeightBlob) -> Result<Vec<f32>, SimError> {
+    let n = blob.elem_count as usize;
+    let expected_bytes = n.saturating_mul(blob.dtype.bytes_per_elem());
+    if blob.data.len() != expected_bytes {
+        return Err(SimError::ShapeMismatch(format!(
+            "HWX weight blob for TensorId({}) has {} B, expected {expected_bytes} B",
+            blob.tensor_id.0,
+            blob.data.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(n);
+    match blob.dtype {
+        DType::Fp16 => {
+            for chunk in blob.data.chunks_exact(2) {
+                out.push(f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+            }
+        }
+        DType::Fp32 => {
+            for chunk in blob.data.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        DType::Int8 => {
+            for &b in &blob.data {
+                out.push(f32::from(b as i8));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_sim_metrics(
+    sram: &H14SramModel,
+    measured_peak_sram: usize,
+    tile_count: usize,
+    op_executions: usize,
+    roofline_model: &H14RooflineModel,
+) -> Result<SimMetrics, SimError> {
+    if measured_peak_sram > H14_SIM_SRAM_BYTES {
+        return Err(SimError::SramOutOfBounds {
+            offset: 0,
+            len: measured_peak_sram,
+            capacity: H14_SIM_SRAM_BYTES,
+        });
+    }
+    let counters = sram.counters();
+    let total_dma_bytes = counters
+        .total_dma_in_bytes
+        .saturating_add(counters.total_dma_out_bytes);
+    let total_flops = counters
+        .fp16_mac_ops
+        .saturating_mul(2)
+        .saturating_add(counters.int8_mac_ops.saturating_mul(2))
+        .saturating_add(counters.elementwise_ops);
+    let roofline = roofline_model.evaluate(&counters);
+
+    Ok(SimMetrics {
+        peak_sram_bytes: measured_peak_sram,
+        sram_capacity_bytes: H14_SIM_SRAM_BYTES,
+        sram_utilization_pct: ((measured_peak_sram as f64) / (H14_SIM_SRAM_BYTES as f64) * 100.0)
+            as f32,
+        total_dma_in_bytes: counters.total_dma_in_bytes,
+        total_dma_out_bytes: counters.total_dma_out_bytes,
+        total_dma_bytes,
+        total_sram_read_bytes: counters.total_sram_read_bytes,
+        total_sram_write_bytes: counters.total_sram_write_bytes,
+        fp16_mac_ops: counters.fp16_mac_ops,
+        int8_mac_ops: counters.int8_mac_ops,
+        elementwise_ops: counters.elementwise_ops,
+        total_flops,
+        tile_count,
+        op_executions,
+        agx_gpu_vram_bytes: 0,
+        roofline,
+    })
+}
+
+/// Execute a decoded, CRC-verified [`DecodedHwx`] binary directly on the `32 MiB` SRAM simulator
+/// using `decoded.task_descriptors`, `decoded.tiles`, and `decoded.sram_plan` (without calling
+/// `reconstruct_graph()` or re-running `schedule_graph()`).
 pub fn simulate_hwx(
     decoded: &DecodedHwx,
     inputs: &BTreeMap<TensorId, Vec<f32>>,
     scheduler_cfg: &SchedulerConfig,
 ) -> Result<SimResult, SimError> {
+    simulate_hwx_with_roofline(
+        decoded,
+        inputs,
+        scheduler_cfg,
+        &H14RooflineModel::m2_h14_default(),
+    )
+}
+
+/// Execute a decoded [`DecodedHwx`] binary directly on [`H14SramModel`] with a custom roofline model.
+pub fn simulate_hwx_with_roofline(
+    decoded: &DecodedHwx,
+    inputs: &BTreeMap<TensorId, Vec<f32>>,
+    scheduler_cfg: &SchedulerConfig,
+    roofline_model: &H14RooflineModel,
+) -> Result<SimResult, SimError> {
+    if decoded.header.agx_gpu_vram_bytes != 0 {
+        return Err(SimError::ForbiddenAgxGpuVram {
+            bytes: decoded.header.agx_gpu_vram_bytes as usize,
+        });
+    }
     if !decoded.fits_within_32mib_zero_vram() {
         return Err(SimError::SramOutOfBounds {
             offset: 0,
@@ -800,9 +1188,458 @@ pub fn simulate_hwx(
             capacity: H14_SIM_SRAM_BYTES,
         });
     }
-    let graph = decoded.reconstruct_graph()?;
-    let schedule = schedule_graph(&graph, scheduler_cfg)?;
-    simulate_scheduled_graph(&graph, &schedule, inputs)
+    if decoded.tiles.is_empty() || decoded.task_descriptors.is_empty() {
+        return Err(SimError::UnsupportedSchedule(
+            "decoded HWX has empty tiles or task_descriptors".to_string(),
+        ));
+    }
+
+    let align_bytes = (decoded.text_properties.sram_align_bytes as usize).max(H14_SRAM_ALIGN_BYTES);
+    let budget = (decoded.text_properties.sram_budget_bytes as usize)
+        .min(scheduler_cfg.sram_budget_bytes)
+        .min(H14_SIM_SRAM_BYTES);
+    if (decoded.header.peak_sram_bytes as usize) > budget {
+        return Err(SimError::SramOutOfBounds {
+            offset: 0,
+            len: decoded.header.peak_sram_bytes as usize,
+            capacity: budget,
+        });
+    }
+
+    let pingpong =
+        (decoded.text_properties.property_flags & PROP_FLAG_DOUBLE_BUFFER_PINGPONG) != 0;
+    let per_tile_cap = if pingpong {
+        ((budget / 2) / align_bytes) * align_bytes
+    } else {
+        budget
+    };
+    if per_tile_cap == 0 {
+        return Err(SimError::SramOutOfBounds {
+            offset: 0,
+            len: align_bytes,
+            capacity: budget,
+        });
+    }
+
+    // Verify decoded Section 7 SRAM plan directly via zero-allocation O(N log N) sweep-line.
+    let plan_spans: Vec<SramSpanRecord> = decoded
+        .sram_plan
+        .allocations
+        .iter()
+        .map(|r| SramSpanRecord {
+            buffer_id: r.buffer_id,
+            sram_offset: r.sram_offset as usize,
+            raw_bytes: r.raw_bytes as usize,
+            aligned_bytes: r.aligned_bytes as usize,
+            start_step: r.start_step as usize,
+            end_step: r.end_step as usize,
+            physical_slot_id: r.physical_slot_id,
+            aliased_from: r.aliased_from,
+        })
+        .collect();
+    verify_sram_span_records(&plan_spans, per_tile_cap.min(H14_SIM_SRAM_BYTES), align_bytes)?;
+
+    // Build tensor metadata, O(log T) lookup index, and Host BO from Section 1 & Section 5,
+    // enforcing strict per-tensor and cumulative host-BO caps against untrusted shape OOM bombs.
+    let mut tensor_map: BTreeMap<TensorId, &HwxTensorRecord> = BTreeMap::new();
+    let mut meta_map: BTreeMap<TensorId, TensorMeta> = BTreeMap::new();
+    let mut host_bo: BTreeMap<TensorId, Vec<f32>> = BTreeMap::new();
+    let mut cumulative_host_f32_bytes = 0usize;
+    for tr in &decoded.generic.tensors {
+        if tensor_map.insert(tr.tensor_id, tr).is_some() {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "duplicate TensorId({}) in decoded HWX Generic section",
+                tr.tensor_id.0
+            )));
+        }
+        let expected = checked_sim_numel(tr.shape, "HWX tensor")?;
+        let f32_bytes = expected
+            .checked_mul(4)
+            .ok_or_else(|| SimError::ShapeMismatch("HWX tensor host f32 byte overflow".to_string()))?;
+        cumulative_host_f32_bytes = cumulative_host_f32_bytes
+            .checked_add(f32_bytes)
+            .ok_or_else(|| SimError::ShapeMismatch("HWX cumulative host BO overflow".to_string()))?;
+        if cumulative_host_f32_bytes > H14_SIM_MAX_TOTAL_HOST_BO_BYTES {
+            return Err(SimError::ShapeMismatch(format!(
+                "HWX cumulative host BO {cumulative_host_f32_bytes} B exceeds cap {H14_SIM_MAX_TOTAL_HOST_BO_BYTES} B"
+            )));
+        }
+        let expected_bo = tr
+            .shape
+            .host_bo_bytes(tr.dtype)
+            .ok_or_else(|| SimError::ShapeMismatch("HWX tensor host_bo_bytes overflow".to_string()))?
+            as u64;
+        if tr.host_bo_bytes != expected_bo {
+            return Err(SimError::ShapeMismatch(format!(
+                "HWX TensorId({}) host_bo_bytes={} != expected {expected_bo}",
+                tr.tensor_id.0, tr.host_bo_bytes
+            )));
+        }
+        meta_map.insert(
+            tr.tensor_id,
+            TensorMeta {
+                shape: tr.shape,
+                dtype: tr.dtype,
+                role: tr.role,
+            },
+        );
+        if let Some(provided) = inputs.get(&tr.tensor_id) {
+            if provided.len() != expected {
+                return Err(SimError::ShapeMismatch(format!(
+                    "HWX input TensorId({}) expects {expected} elems, got {}",
+                    tr.tensor_id.0,
+                    provided.len()
+                )));
+            }
+            host_bo.insert(tr.tensor_id, provided.clone());
+        } else if let Some(w_idx) = tr.weight_index {
+            let ws = decoded.weights.as_ref().ok_or_else(|| {
+                SimError::UnsupportedSchedule(format!(
+                    "HWX tensor {} references weight_index={w_idx} but Section 5 is absent",
+                    tr.tensor_id.0
+                ))
+            })?;
+            let blob = ws.weights.get(w_idx as usize).ok_or_else(|| {
+                SimError::UnsupportedSchedule(format!("HWX weight_index={w_idx} out of range"))
+            })?;
+            let unpacked = unpack_hwx_weight_blob(blob)?;
+            if unpacked.len() != expected {
+                return Err(SimError::ShapeMismatch(format!(
+                    "HWX weight TensorId({}) expects {expected} elems, got {}",
+                    tr.tensor_id.0,
+                    unpacked.len()
+                )));
+            }
+            host_bo.insert(tr.tensor_id, unpacked);
+        }
+    }
+    for &inp_id in &decoded.generic.inputs {
+        if !host_bo.contains_key(&inp_id) {
+            return Err(SimError::MissingTensorData(inp_id));
+        }
+    }
+
+    let strategy = decoded.tile_strategy();
+    for td in &decoded.task_descriptors {
+        td.validate()?;
+        let _ = td_operand_sram_spans_with_map(td, &tensor_map, strategy, align_bytes)?;
+    }
+
+    let mut sram = H14SramModel::new(budget)?;
+    let mut op_executions = 0usize;
+
+    let outputs = match strategy {
+        TileStrategy::Untiled => {
+            let tile_rec = &decoded.tiles[0];
+            sram.set_bank_window(tile_rec.sram_bank_base_offset as usize, per_tile_cap)?;
+            let first = tile_rec.first_td_index as usize;
+            let count = tile_rec.td_count as usize;
+            let tds = decoded
+                .task_descriptors
+                .get(first..first + count)
+                .ok_or_else(|| {
+                    SimError::UnsupportedSchedule("HWX tile TD slice out of range".to_string())
+                })?;
+            execute_hwx_island_tds(
+                &decoded.generic.outputs,
+                &tensor_map,
+                strategy,
+                align_bytes,
+                tile_rec.tile_index,
+                tds,
+                &meta_map,
+                &host_bo,
+                &mut sram,
+                &mut op_executions,
+            )?
+        }
+        TileStrategy::FusedSpatial(axis) => {
+            let mut full_outputs: BTreeMap<TensorId, Vec<f32>> = BTreeMap::new();
+            for &out_id in &decoded.generic.outputs {
+                let out_shape = meta_map
+                    .get(&out_id)
+                    .ok_or(SimError::MissingTensorData(out_id))?
+                    .shape;
+                let numel = checked_sim_numel(out_shape, "HWX FusedSpatial output")?;
+                full_outputs.insert(out_id, vec![0.0f32; numel]);
+            }
+
+            for tile_rec in &decoded.tiles {
+                sram.set_bank_window(tile_rec.sram_bank_base_offset as usize, per_tile_cap)?;
+                let first = tile_rec.first_td_index as usize;
+                let count = tile_rec.td_count as usize;
+                let tds = decoded
+                    .task_descriptors
+                    .get(first..first + count)
+                    .ok_or_else(|| {
+                        SimError::UnsupportedSchedule("HWX tile TD slice out of range".to_string())
+                    })?;
+
+                let mut tile_meta = BTreeMap::new();
+                let mut tile_bo = BTreeMap::new();
+                for (&tid, &m) in &meta_map {
+                    if m.role == MemoryRole::Weight {
+                        tile_meta.insert(tid, m);
+                        if let Some(full) = host_bo.get(&tid) {
+                            tile_bo.insert(tid, full.clone());
+                        }
+                    } else {
+                        let _ = checked_tile_range(
+                            tile_rec.m_start as usize,
+                            tile_rec.m_len as usize,
+                            m.shape.dim(axis),
+                            tile_rec.tile_index as usize,
+                            "fused_spatial_m",
+                        )?;
+                        tile_meta.insert(
+                            tid,
+                            TensorMeta {
+                                shape: m.shape.with_dim(axis, tile_rec.m_len as usize),
+                                dtype: m.dtype,
+                                role: m.role,
+                            },
+                        );
+                        if let Some(full) = host_bo.get(&tid) {
+                            tile_bo.insert(
+                                tid,
+                                slice_tensor_along_axis(
+                                    m.shape,
+                                    full,
+                                    axis,
+                                    tile_rec.m_start as usize,
+                                    tile_rec.m_len as usize,
+                                )?,
+                            );
+                        }
+                    }
+                }
+
+                let tile_out = execute_hwx_island_tds(
+                    &decoded.generic.outputs,
+                    &tensor_map,
+                    strategy,
+                    align_bytes,
+                    tile_rec.tile_index,
+                    tds,
+                    &tile_meta,
+                    &tile_bo,
+                    &mut sram,
+                    &mut op_executions,
+                )?;
+                for &out_id in &decoded.generic.outputs {
+                    let full_shape = meta_map[&out_id].shape;
+                    let tile_shape = full_shape.with_dim(axis, tile_rec.m_len as usize);
+                    let dst = full_outputs
+                        .get_mut(&out_id)
+                        .ok_or(SimError::MissingTensorData(out_id))?;
+                    scatter_tensor_along_axis(
+                        full_shape,
+                        dst,
+                        axis,
+                        tile_rec.m_start as usize,
+                        tile_shape,
+                        &tile_out[&out_id],
+                    )?;
+                }
+            }
+            full_outputs
+        }
+        TileStrategy::PerOp3d => {
+            let mut active_k_accum: Option<ActiveKAccum> = None;
+            for tile_rec in &decoded.tiles {
+                sram.set_bank_window(tile_rec.sram_bank_base_offset as usize, per_tile_cap)?;
+                if tile_rec.td_count != 1 {
+                    return Err(SimError::UnsupportedSchedule(format!(
+                        "PerOp3d HWX tile {} expected td_count=1, got {}",
+                        tile_rec.tile_index, tile_rec.td_count
+                    )));
+                }
+                let td = decoded
+                    .task_descriptors
+                    .get(tile_rec.first_td_index as usize)
+                    .ok_or_else(|| {
+                        SimError::UnsupportedSchedule("HWX PerOp3d TD index out of range".to_string())
+                    })?;
+                if td.tile_index != tile_rec.tile_index {
+                    return Err(SimError::UnsupportedSchedule(format!(
+                        "HWX TD {} tile_index={} mismatches tile record {}",
+                        td.td_index, td.tile_index, tile_rec.tile_index
+                    )));
+                }
+                let (s0_span, s1_span, s2_span, dst_span) = td_operand_sram_spans_with_map(
+                    td,
+                    &tensor_map,
+                    TileStrategy::PerOp3d,
+                    align_bytes,
+                )?;
+                let op = td.to_h14_op()?;
+                let td_accum_partial = td.opcode == OpOpcode::MatMulConv1x1
+                    && (td.subop_flags & (1 << 4)) != 0;
+                if td_accum_partial != tile_rec.accumulate_partial {
+                    return Err(SimError::UnsupportedSchedule(format!(
+                        "HWX TD {} accumulate_partial={} mismatches tile record {}",
+                        td.td_index, td_accum_partial, tile_rec.accumulate_partial
+                    )));
+                }
+                if let H14Op::MatMulConv1x1(ref mm) = op {
+                    let is_last_k = u64::from(td.tile_k_start) + u64::from(td.tile_k_len)
+                        == u64::from(td.aux_k_or_stride);
+                    if !is_last_k && mm.bias.is_some() {
+                        return Err(SimError::UnsupportedSchedule(format!(
+                            "HWX MatMul TD {} sets has_bias on non-last K-tile",
+                            td.td_index
+                        )));
+                    }
+                }
+                let bindings = TileSramBindings {
+                    tile_index: tile_rec.tile_index as usize,
+                    m_range: TileRange::new(td.tile_m_start as usize, td.tile_m_len as usize),
+                    n_range: TileRange::new(td.tile_n_start as usize, td.tile_n_len as usize),
+                    k_range: TileRange::new(td.tile_k_start as usize, td.tile_k_len as usize),
+                    accumulate_partial: td_accum_partial,
+                    src0: (td.src0_sram_offset as usize, s0_span as usize),
+                    src1: s1_span.map(|len| (td.src1_sram_offset as usize, len as usize)),
+                    src2: s2_span.map(|len| (td.src2_sram_offset as usize, len as usize)),
+                    dst: (td.dst_sram_offset as usize, dst_span as usize),
+                    scratch: (td.scratch_sram_bytes > 0)
+                        .then_some((td.scratch_sram_offset as usize, td.scratch_sram_bytes as usize)),
+                };
+                execute_per_op_with_bindings(
+                    &meta_map,
+                    NodeId(td.node_id),
+                    &op,
+                    &bindings,
+                    &mut host_bo,
+                    &mut active_k_accum,
+                    &mut sram,
+                )?;
+                op_executions += 1;
+            }
+            if active_k_accum.is_some() {
+                return Err(SimError::UnsupportedSchedule(
+                    "HWX PerOp3d schedule ended with unfinished K-split accumulator".to_string(),
+                ));
+            }
+            let mut outs = BTreeMap::new();
+            for &out_id in &decoded.generic.outputs {
+                let vals = host_bo
+                    .get(&out_id)
+                    .cloned()
+                    .ok_or(SimError::MissingTensorData(out_id))?;
+                outs.insert(out_id, vals);
+            }
+            outs
+        }
+    };
+
+    sram.clear_bank_window();
+    let measured_peak_sram = sram
+        .peak_sram_bytes()
+        .max(decoded.header.peak_sram_bytes as usize);
+    let metrics = build_sim_metrics(
+        &sram,
+        measured_peak_sram,
+        decoded.tiles.len(),
+        op_executions,
+        roofline_model,
+    )?;
+
+    Ok(SimResult { outputs, metrics })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_hwx_island_tds(
+    graph_outputs: &[TensorId],
+    tensor_map: &BTreeMap<TensorId, &HwxTensorRecord>,
+    strategy: TileStrategy,
+    align_bytes: usize,
+    tile_index: u32,
+    tds: &[H14TaskDescriptor],
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
+    host_bo: &BTreeMap<TensorId, Vec<f32>>,
+    sram: &mut H14SramModel,
+    op_executions: &mut usize,
+) -> Result<BTreeMap<TensorId, Vec<f32>>, SimError> {
+    let mut loaded_this_tile: BTreeSet<TensorId> = BTreeSet::new();
+    let mut output_sram_loc: BTreeMap<TensorId, (usize, usize)> = BTreeMap::new();
+
+    for td in tds {
+        if td.tile_index != tile_index {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "HWX TD {} tile_index={} mismatches tile {}",
+                td.td_index, td.tile_index, tile_index
+            )));
+        }
+        let (s0_span, s1_span, s2_span, dst_span) =
+            td_operand_sram_spans_with_map(td, tensor_map, strategy, align_bytes)?;
+        let op = td.to_h14_op()?;
+
+        // DMA-load any GraphInput / Weight operand referenced by this TD once per tile at the
+        // exact TD SRAM offset so any TD offset aliasing bug corrupts SRAM identically to hardware.
+        for (raw_tid, off, span_opt) in [
+            (td.src0_tensor_id, td.src0_sram_offset, Some(s0_span)),
+            (td.src1_tensor_id, td.src1_sram_offset, s1_span),
+            (td.src2_tensor_id, td.src2_sram_offset, s2_span),
+        ] {
+            if raw_tid == HWX_NO_ID {
+                continue;
+            }
+            let tid = TensorId(raw_tid);
+            let meta = meta_map.get(&tid).ok_or(SimError::MissingTensorData(tid))?;
+            if matches!(meta.role, MemoryRole::GraphInput | MemoryRole::Weight)
+                && loaded_this_tile.insert(tid)
+            {
+                let span = span_opt.ok_or(SimError::MissingAllocation {
+                    tile_index: tile_index as usize,
+                    tensor_id: tid,
+                })?;
+                let data = host_bo.get(&tid).ok_or(SimError::MissingTensorData(tid))?;
+                sram.dma_load_tensor(off as usize, span as usize, meta.shape, meta.dtype, data)?;
+            }
+        }
+
+        if td.scratch_sram_bytes > 0 {
+            sram.touch_scratch(td.scratch_sram_offset as usize, td.scratch_sram_bytes as usize)?;
+        }
+
+        let td_bindings = IslandOpSpans {
+            src0: (td.src0_sram_offset as usize, s0_span as usize),
+            src1: s1_span.map(|len| (td.src1_sram_offset as usize, len as usize)),
+            src2: s2_span.map(|len| (td.src2_sram_offset as usize, len as usize)),
+            dst: (td.dst_sram_offset as usize, dst_span as usize),
+        };
+        execute_node_in_sram_with_spans(meta_map, &op, td_bindings, tile_index as usize, sram)?;
+        output_sram_loc.insert(
+            TensorId(td.dst_tensor_id),
+            (td.dst_sram_offset as usize, dst_span as usize),
+        );
+        *op_executions += 1;
+    }
+
+    let mut outputs = BTreeMap::new();
+    for &out_id in graph_outputs {
+        let meta = meta_map
+            .get(&out_id)
+            .ok_or(SimError::MissingTensorData(out_id))?;
+        let &(out_off, out_span) =
+            output_sram_loc
+                .get(&out_id)
+                .ok_or(SimError::MissingAllocation {
+                    tile_index: tile_index as usize,
+                    tensor_id: out_id,
+                })?;
+        let vals = sram.dma_store_tensor(out_off, out_span, meta.shape, meta.dtype)?;
+        outputs.insert(out_id, vals);
+    }
+    Ok(outputs)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IslandOpSpans {
+    src0: (usize, usize),
+    src1: Option<(usize, usize)>,
+    src2: Option<(usize, usize)>,
+    dst: (usize, usize),
 }
 
 /// Execute a validated [`H14Graph`] + [`TileSchedule`] with a custom [`H14RooflineModel`].
@@ -822,13 +1659,23 @@ pub fn simulate_scheduled_graph_with_roofline(
         });
     }
 
-    // Populate Host BO store (AneHostBo: 16 KiB-aligned host RAM, 0 B AGX GPU VRAM).
+    // Populate Host BO store (AneHostBo: 16 KiB-aligned host RAM, 0 B AGX GPU VRAM),
+    // enforcing strict per-tensor and cumulative host-BO caps.
     let mut host_bo: BTreeMap<TensorId, Vec<f32>> = BTreeMap::new();
+    let mut cumulative_host_f32_bytes = 0usize;
     for t in &graph.tensors {
-        let expected = t
-            .shape
-            .numel()
-            .ok_or_else(|| SimError::ShapeMismatch("tensor numel overflow".to_string()))?;
+        let expected = checked_sim_numel(t.shape, "graph tensor")?;
+        let f32_bytes = expected
+            .checked_mul(4)
+            .ok_or_else(|| SimError::ShapeMismatch("graph host f32 byte overflow".to_string()))?;
+        cumulative_host_f32_bytes = cumulative_host_f32_bytes
+            .checked_add(f32_bytes)
+            .ok_or_else(|| SimError::ShapeMismatch("graph cumulative host BO overflow".to_string()))?;
+        if cumulative_host_f32_bytes > H14_SIM_MAX_TOTAL_HOST_BO_BYTES {
+            return Err(SimError::ShapeMismatch(format!(
+                "graph cumulative host BO {cumulative_host_f32_bytes} B exceeds cap {H14_SIM_MAX_TOTAL_HOST_BO_BYTES} B"
+            )));
+        }
         if let Some(provided) = inputs.get(&t.id) {
             if provided.len() != expected {
                 return Err(SimError::ShapeMismatch(format!(
@@ -848,7 +1695,9 @@ pub fn simulate_scheduled_graph_with_roofline(
         }
     }
 
-    let mut sram = H14SramModel::new(schedule.config.sram_budget_bytes.min(H14_SIM_SRAM_BYTES))?;
+    let sram_cap = schedule.config.sram_budget_bytes.min(H14_SIM_SRAM_BYTES);
+    let per_tile_cap = schedule.config.per_tile_sram_budget();
+    let mut sram = H14SramModel::new(sram_cap)?;
     let mut op_executions = 0usize;
 
     let outputs = match schedule.strategy {
@@ -857,65 +1706,50 @@ pub fn simulate_scheduled_graph_with_roofline(
                 .tiles
                 .first()
                 .ok_or_else(|| SimError::UnsupportedSchedule("empty schedule".to_string()))?;
+            sram.set_bank_window(tile.sram_bank_base_offset, per_tile_cap)?;
             execute_untiled_island(graph, tile, &host_bo, &mut sram, &mut op_executions)?
         }
-        TileStrategy::FusedSpatial(axis) => {
-            execute_fused_spatial_tiled(graph, schedule, axis, &host_bo, &mut sram, &mut op_executions)?
-        }
-        TileStrategy::PerOp3d => {
-            execute_per_op_tiled(graph, schedule, &mut host_bo, &mut sram, &mut op_executions)?
-        }
+        TileStrategy::FusedSpatial(axis) => execute_fused_spatial_tiled(
+            graph,
+            schedule,
+            axis,
+            per_tile_cap,
+            &host_bo,
+            &mut sram,
+            &mut op_executions,
+        )?,
+        TileStrategy::PerOp3d => execute_per_op_tiled(
+            graph,
+            schedule,
+            per_tile_cap,
+            &mut host_bo,
+            &mut sram,
+            &mut op_executions,
+        )?,
     };
 
-    // Account for dual-bank PingPong peak SRAM if enabled in schedule config.
-    let measured_peak_sram = if schedule.config.double_buffer_pingpong && schedule.tiles.len() >= 2
-    {
-        sram.peak_sram_bytes()
-            .saturating_mul(2)
-            .max(schedule.report.peak_sram_bytes)
-    } else {
-        sram.peak_sram_bytes().max(schedule.report.peak_sram_bytes)
-    };
-    if measured_peak_sram > H14_SIM_SRAM_BYTES {
-        return Err(SimError::SramOutOfBounds {
-            offset: 0,
-            len: measured_peak_sram,
-            capacity: H14_SIM_SRAM_BYTES,
-        });
-    }
-
-    let counters = sram.counters();
-    let total_dma_bytes = counters
-        .total_dma_in_bytes
-        .saturating_add(counters.total_dma_out_bytes);
-    let total_flops = counters
-        .fp16_mac_ops
-        .saturating_mul(2)
-        .saturating_add(counters.int8_mac_ops.saturating_mul(2))
-        .saturating_add(counters.elementwise_ops);
-    let roofline = roofline_model.evaluate(&counters);
-
-    let metrics = SimMetrics {
-        peak_sram_bytes: measured_peak_sram,
-        sram_capacity_bytes: H14_SIM_SRAM_BYTES,
-        sram_utilization_pct: ((measured_peak_sram as f64) / (H14_SIM_SRAM_BYTES as f64) * 100.0)
-            as f32,
-        total_dma_in_bytes: counters.total_dma_in_bytes,
-        total_dma_out_bytes: counters.total_dma_out_bytes,
-        total_dma_bytes,
-        total_sram_read_bytes: counters.total_sram_read_bytes,
-        total_sram_write_bytes: counters.total_sram_write_bytes,
-        fp16_mac_ops: counters.fp16_mac_ops,
-        int8_mac_ops: counters.int8_mac_ops,
-        elementwise_ops: counters.elementwise_ops,
-        total_flops,
-        tile_count: schedule.tiles.len(),
+    sram.clear_bank_window();
+    // Bank-offset PingPong tiles physically address Bank 0 and Bank 1 inside H14SramModel,
+    // so sram.peak_sram_bytes() already captures the true multi-bank physical high-water mark.
+    let measured_peak_sram = sram.peak_sram_bytes().max(schedule.report.peak_sram_bytes);
+    let metrics = build_sim_metrics(
+        &sram,
+        measured_peak_sram,
+        schedule.tiles.len(),
         op_executions,
-        agx_gpu_vram_bytes: 0,
-        roofline,
-    };
+        roofline_model,
+    )?;
 
     Ok(SimResult { outputs, metrics })
+}
+
+fn tile_phys_offset(tile: &ScheduledTile, alloc: &SramAllocation) -> Result<usize, SimError> {
+    tile.physical_sram_offset(alloc.sram_offset)
+        .ok_or(SimError::SramOutOfBounds {
+            offset: tile.sram_bank_base_offset,
+            len: alloc.sram_offset,
+            capacity: H14_SIM_SRAM_BYTES,
+        })
 }
 
 // ============================================================================
@@ -935,6 +1769,7 @@ fn execute_untiled_island(
         H14_SRAM_ALIGN_BYTES,
     )?;
 
+    let meta_map = graph_tensor_meta_map(graph);
     let alloc_by_tensor: BTreeMap<TensorId, &SramAllocation> = tile
         .sram_allocations
         .iter()
@@ -942,7 +1777,7 @@ fn execute_untiled_island(
         .collect();
 
     for (step, node) in graph.nodes.iter().enumerate() {
-        // 1. DMA-load any GraphInput or Weight born at `step` into its exact static SRAM offset.
+        // 1. DMA-load any GraphInput or Weight born at `step` into its exact physical SRAM offset.
         for alloc in &tile.sram_allocations {
             if alloc.start_step != step {
                 continue;
@@ -957,7 +1792,8 @@ fn execute_untiled_island(
             let data = host_bo
                 .get(&tid)
                 .ok_or(SimError::MissingTensorData(tid))?;
-            sram.dma_load_tensor(alloc.sram_offset, desc.shape, desc.dtype, data)?;
+            let phys_off = tile_phys_offset(tile, alloc)?;
+            sram.dma_load_tensor(phys_off, alloc.aligned_bytes, desc.shape, desc.dtype, data)?;
         }
 
         // 2. Touch op-local scratchpad span if allocated for this node.
@@ -966,15 +1802,76 @@ fn execute_untiled_island(
             .iter()
             .find(|a| a.kind == BufferKind::OpScratch && a.owner_node == Some(node.id))
         {
-            sram.touch_scratch(scratch.sram_offset, scratch.aligned_bytes)?;
+            let phys_off = tile_phys_offset(tile, scratch)?;
+            sram.touch_scratch(phys_off, scratch.aligned_bytes)?;
         }
 
         // 3. Execute op reading operands strictly from H14 SRAM and writing output to H14 SRAM.
-        execute_node_in_sram(graph, &node.op, &alloc_by_tensor, tile.tile_index, sram)?;
+        let require_span = |tid: TensorId| -> Result<(usize, usize), SimError> {
+            let alloc = alloc_by_tensor
+                .get(&tid)
+                .copied()
+                .ok_or(SimError::MissingAllocation {
+                    tile_index: tile.tile_index,
+                    tensor_id: tid,
+                })?;
+            Ok((tile_phys_offset(tile, alloc)?, alloc.aligned_bytes))
+        };
+        let spans = match &node.op {
+            H14Op::MatMulConv1x1(m) => IslandOpSpans {
+                src0: require_span(m.input)?,
+                src1: Some(require_span(m.weight)?),
+                src2: match m.bias {
+                    Some(bid) => Some(require_span(bid)?),
+                    None => None,
+                },
+                dst: require_span(m.output)?,
+            },
+            H14Op::LayerNorm(ln) => IslandOpSpans {
+                src0: require_span(ln.input)?,
+                src1: match ln.gamma {
+                    Some(gid) => Some(require_span(gid)?),
+                    None => None,
+                },
+                src2: match ln.beta {
+                    Some(bid) => Some(require_span(bid)?),
+                    None => None,
+                },
+                dst: require_span(ln.output)?,
+            },
+            H14Op::Activation(act) => IslandOpSpans {
+                src0: require_span(act.input)?,
+                src1: None,
+                src2: None,
+                dst: require_span(act.output)?,
+            },
+            H14Op::Softmax(sm) => IslandOpSpans {
+                src0: require_span(sm.input)?,
+                src1: None,
+                src2: None,
+                dst: require_span(sm.output)?,
+            },
+            H14Op::ResidualAdd(add) => IslandOpSpans {
+                src0: require_span(add.lhs)?,
+                src1: Some(require_span(add.rhs)?),
+                src2: None,
+                dst: require_span(add.output)?,
+            },
+            H14Op::DepthwiseConv1d(dw) => IslandOpSpans {
+                src0: require_span(dw.input)?,
+                src1: Some(require_span(dw.weight)?),
+                src2: match dw.bias {
+                    Some(bid) => Some(require_span(bid)?),
+                    None => None,
+                },
+                dst: require_span(dw.output)?,
+            },
+        };
+        execute_node_in_sram_with_spans(&meta_map, &node.op, spans, tile.tile_index, sram)?;
         *op_executions += 1;
     }
 
-    // 4. DMA-store every graph output from its static SRAM offset back to Host BO.
+    // 4. DMA-store every graph output from its static physical SRAM offset back to Host BO.
     let mut outputs = BTreeMap::new();
     for &out_id in &graph.outputs {
         let desc = graph.require_tensor(out_id)?;
@@ -984,42 +1881,48 @@ fn execute_untiled_island(
                 tile_index: tile.tile_index,
                 tensor_id: out_id,
             })?;
-        let vals = sram.dma_store_tensor(alloc.sram_offset, desc.shape, desc.dtype)?;
+        let phys_off = tile_phys_offset(tile, alloc)?;
+        let vals = sram.dma_store_tensor(phys_off, alloc.aligned_bytes, desc.shape, desc.dtype)?;
         outputs.insert(out_id, vals);
     }
 
     Ok(outputs)
 }
 
-fn execute_node_in_sram(
-    graph: &H14Graph,
+fn execute_node_in_sram_with_spans(
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
     op: &H14Op,
-    allocs: &BTreeMap<TensorId, &SramAllocation>,
+    spans: IslandOpSpans,
     tile_index: usize,
     sram: &mut H14SramModel,
 ) -> Result<(), SimError> {
-    let require_alloc = |tid: TensorId| -> Result<&SramAllocation, SimError> {
-        allocs
+    let require_meta = |tid: TensorId| -> Result<TensorMeta, SimError> {
+        meta_map
             .get(&tid)
             .copied()
-            .ok_or(SimError::MissingAllocation {
-                tile_index,
-                tensor_id: tid,
-            })
+            .ok_or(SimError::MissingTensorData(tid))
     };
 
     match op {
         H14Op::MatMulConv1x1(m) => {
-            let inp_d = graph.require_tensor(m.input)?;
-            let wt_d = graph.require_tensor(m.weight)?;
-            let out_d = graph.require_tensor(m.output)?;
+            let inp_d = require_meta(m.input)?;
+            let wt_d = require_meta(m.weight)?;
+            let out_d = require_meta(m.output)?;
+            let (w_off, w_len) = spans.src1.ok_or(SimError::MissingAllocation {
+                tile_index,
+                tensor_id: m.weight,
+            })?;
 
-            let inp = sram.read_tensor(require_alloc(m.input)?.sram_offset, inp_d.shape, inp_d.dtype)?;
-            let wt = sram.read_tensor(require_alloc(m.weight)?.sram_offset, wt_d.shape, wt_d.dtype)?;
+            let inp = sram.read_tensor(spans.src0.0, spans.src0.1, inp_d.shape, inp_d.dtype)?;
+            let wt = sram.read_tensor(w_off, w_len, wt_d.shape, wt_d.dtype)?;
             let bias = match m.bias {
                 Some(bid) => {
-                    let bd = graph.require_tensor(bid)?;
-                    Some(sram.read_tensor(require_alloc(bid)?.sram_offset, bd.shape, bd.dtype)?)
+                    let bd = require_meta(bid)?;
+                    let (b_off, b_len) = spans.src2.ok_or(SimError::MissingAllocation {
+                        tile_index,
+                        tensor_id: bid,
+                    })?;
+                    Some(sram.read_tensor(b_off, b_len, bd.shape, bd.dtype)?)
                 }
                 None => None,
             };
@@ -1039,28 +1942,31 @@ fn execute_node_in_sram(
             let is_int8 = inp_d.dtype == DType::Int8 && wt_d.dtype == DType::Int8;
             sram.record_macs(is_int8, macs);
             sram.record_elemwise(elemwise);
-            sram.write_tensor(
-                require_alloc(m.output)?.sram_offset,
-                out_d.shape,
-                out_d.dtype,
-                &out_vals,
-            )?;
+            sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
         }
         H14Op::LayerNorm(ln) => {
-            let inp_d = graph.require_tensor(ln.input)?;
-            let out_d = graph.require_tensor(ln.output)?;
-            let inp = sram.read_tensor(require_alloc(ln.input)?.sram_offset, inp_d.shape, inp_d.dtype)?;
+            let inp_d = require_meta(ln.input)?;
+            let out_d = require_meta(ln.output)?;
+            let inp = sram.read_tensor(spans.src0.0, spans.src0.1, inp_d.shape, inp_d.dtype)?;
             let gamma = match ln.gamma {
                 Some(gid) => {
-                    let gd = graph.require_tensor(gid)?;
-                    Some(sram.read_tensor(require_alloc(gid)?.sram_offset, gd.shape, gd.dtype)?)
+                    let gd = require_meta(gid)?;
+                    let (g_off, g_len) = spans.src1.ok_or(SimError::MissingAllocation {
+                        tile_index,
+                        tensor_id: gid,
+                    })?;
+                    Some(sram.read_tensor(g_off, g_len, gd.shape, gd.dtype)?)
                 }
                 None => None,
             };
             let beta = match ln.beta {
                 Some(bid) => {
-                    let bd = graph.require_tensor(bid)?;
-                    Some(sram.read_tensor(require_alloc(bid)?.sram_offset, bd.shape, bd.dtype)?)
+                    let bd = require_meta(bid)?;
+                    let (b_off, b_len) = spans.src2.ok_or(SimError::MissingAllocation {
+                        tile_index,
+                        tensor_id: bid,
+                    })?;
+                    Some(sram.read_tensor(b_off, b_len, bd.shape, bd.dtype)?)
                 }
                 None => None,
             };
@@ -1073,17 +1979,12 @@ fn execute_node_in_sram(
                 out_d.dtype,
             );
             sram.record_elemwise((inp.len() as u64).saturating_mul(8));
-            sram.write_tensor(
-                require_alloc(ln.output)?.sram_offset,
-                out_d.shape,
-                out_d.dtype,
-                &out_vals,
-            )?;
+            sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
         }
         H14Op::Activation(act) => {
-            let inp_d = graph.require_tensor(act.input)?;
-            let out_d = graph.require_tensor(act.output)?;
-            let inp = sram.read_tensor(require_alloc(act.input)?.sram_offset, inp_d.shape, inp_d.dtype)?;
+            let inp_d = require_meta(act.input)?;
+            let out_d = require_meta(act.output)?;
+            let inp = sram.read_tensor(spans.src0.0, spans.src0.1, inp_d.shape, inp_d.dtype)?;
             let out_vals: Vec<f32> = inp
                 .iter()
                 .map(|&x| {
@@ -1098,51 +1999,48 @@ fn execute_node_in_sram(
                 ActivationKind::GeluExact | ActivationKind::GeluTanh => 10,
             };
             sram.record_elemwise((inp.len() as u64).saturating_mul(ops_per));
-            sram.write_tensor(
-                require_alloc(act.output)?.sram_offset,
-                out_d.shape,
-                out_d.dtype,
-                &out_vals,
-            )?;
+            sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
         }
         H14Op::Softmax(sm) => {
-            let inp_d = graph.require_tensor(sm.input)?;
-            let out_d = graph.require_tensor(sm.output)?;
-            let inp = sram.read_tensor(require_alloc(sm.input)?.sram_offset, inp_d.shape, inp_d.dtype)?;
+            let inp_d = require_meta(sm.input)?;
+            let out_d = require_meta(sm.output)?;
+            let inp = sram.read_tensor(spans.src0.0, spans.src0.1, inp_d.shape, inp_d.dtype)?;
             let out_vals = compute_softmax_h14(sm, inp_d.shape, &inp, out_d.dtype);
             sram.record_elemwise((inp.len() as u64).saturating_mul(6));
-            sram.write_tensor(
-                require_alloc(sm.output)?.sram_offset,
-                out_d.shape,
-                out_d.dtype,
-                &out_vals,
-            )?;
+            sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
         }
         H14Op::ResidualAdd(add) => {
-            let ld = graph.require_tensor(add.lhs)?;
-            let rd = graph.require_tensor(add.rhs)?;
-            let od = graph.require_tensor(add.output)?;
-            let lhs = sram.read_tensor(require_alloc(add.lhs)?.sram_offset, ld.shape, ld.dtype)?;
-            let rhs = sram.read_tensor(require_alloc(add.rhs)?.sram_offset, rd.shape, rd.dtype)?;
+            let ld = require_meta(add.lhs)?;
+            let rd = require_meta(add.rhs)?;
+            let od = require_meta(add.output)?;
+            let (r_off, r_len) = spans.src1.ok_or(SimError::MissingAllocation {
+                tile_index,
+                tensor_id: add.rhs,
+            })?;
+            let lhs = sram.read_tensor(spans.src0.0, spans.src0.1, ld.shape, ld.dtype)?;
+            let rhs = sram.read_tensor(r_off, r_len, rd.shape, rd.dtype)?;
             let out_vals = compute_residual_add_h14(add, ld.shape, &lhs, rd.shape, &rhs, od.dtype);
             sram.record_elemwise((out_vals.len() as u64).saturating_mul(3));
-            sram.write_tensor(
-                require_alloc(add.output)?.sram_offset,
-                od.shape,
-                od.dtype,
-                &out_vals,
-            )?;
+            sram.write_tensor(spans.dst.0, spans.dst.1, od.shape, od.dtype, &out_vals)?;
         }
         H14Op::DepthwiseConv1d(dw) => {
-            let inp_d = graph.require_tensor(dw.input)?;
-            let wt_d = graph.require_tensor(dw.weight)?;
-            let out_d = graph.require_tensor(dw.output)?;
-            let inp = sram.read_tensor(require_alloc(dw.input)?.sram_offset, inp_d.shape, inp_d.dtype)?;
-            let wt = sram.read_tensor(require_alloc(dw.weight)?.sram_offset, wt_d.shape, wt_d.dtype)?;
+            let inp_d = require_meta(dw.input)?;
+            let wt_d = require_meta(dw.weight)?;
+            let out_d = require_meta(dw.output)?;
+            let (w_off, w_len) = spans.src1.ok_or(SimError::MissingAllocation {
+                tile_index,
+                tensor_id: dw.weight,
+            })?;
+            let inp = sram.read_tensor(spans.src0.0, spans.src0.1, inp_d.shape, inp_d.dtype)?;
+            let wt = sram.read_tensor(w_off, w_len, wt_d.shape, wt_d.dtype)?;
             let bias = match dw.bias {
                 Some(bid) => {
-                    let bd = graph.require_tensor(bid)?;
-                    Some(sram.read_tensor(require_alloc(bid)?.sram_offset, bd.shape, bd.dtype)?)
+                    let bd = require_meta(bid)?;
+                    let (b_off, b_len) = spans.src2.ok_or(SimError::MissingAllocation {
+                        tile_index,
+                        tensor_id: bid,
+                    })?;
+                    Some(sram.read_tensor(b_off, b_len, bd.shape, bd.dtype)?)
                 }
                 None => None,
             };
@@ -1160,12 +2058,7 @@ fn execute_node_in_sram(
             let is_int8 = inp_d.dtype == DType::Int8 && wt_d.dtype == DType::Int8;
             sram.record_macs(is_int8, macs);
             sram.record_elemwise(elemwise);
-            sram.write_tensor(
-                require_alloc(dw.output)?.sram_offset,
-                out_d.shape,
-                out_d.dtype,
-                &out_vals,
-            )?;
+            sram.write_tensor(spans.dst.0, spans.dst.1, out_d.shape, out_d.dtype, &out_vals)?;
         }
     }
 
@@ -1182,9 +2075,18 @@ fn slice_tensor_along_axis(
     axis: TensorAxis,
     start: usize,
     len: usize,
-) -> Vec<f32> {
+) -> Result<Vec<f32>, SimError> {
+    let expected_src = checked_sim_numel(shape, "slice_tensor_along_axis src")?;
+    if data.len() != expected_src {
+        return Err(SimError::ShapeMismatch(format!(
+            "slice_tensor_along_axis src len {} != expected {expected_src}",
+            data.len()
+        )));
+    }
+    let _ = checked_tile_range(start, len, shape.dim(axis), 0, "slice_axis")?;
     let out_shape = shape.with_dim(axis, len);
-    let mut out = vec![0.0f32; out_shape.numel().unwrap_or(0)];
+    let out_numel = checked_sim_numel(out_shape, "slice_tensor_along_axis dst")?;
+    let mut out = vec![0.0f32; out_numel];
     for n in 0..out_shape.n {
         let sn = if axis == TensorAxis::N { start + n } else { n };
         for c in 0..out_shape.c {
@@ -1198,7 +2100,7 @@ fn slice_tensor_along_axis(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn scatter_tensor_along_axis(
@@ -1208,7 +2110,31 @@ fn scatter_tensor_along_axis(
     start: usize,
     tile_shape: TensorShape,
     src: &[f32],
-) {
+) -> Result<(), SimError> {
+    let expected_dst = checked_sim_numel(full_shape, "scatter_tensor_along_axis dst")?;
+    if dst.len() != expected_dst {
+        return Err(SimError::ShapeMismatch(format!(
+            "scatter_tensor_along_axis dst len {} != expected {expected_dst}",
+            dst.len()
+        )));
+    }
+    let expected_src = checked_sim_numel(tile_shape, "scatter_tensor_along_axis src")?;
+    if src.len() != expected_src {
+        return Err(SimError::ShapeMismatch(format!(
+            "scatter_tensor_along_axis src len {} != expected {expected_src}",
+            src.len()
+        )));
+    }
+    let tile_len = tile_shape.dim(axis);
+    if tile_shape != full_shape.with_dim(axis, tile_len) {
+        return Err(SimError::ShapeMismatch(format!(
+            "scatter_tensor_along_axis tile {:?} incompatible with full {:?} on {:?}",
+            tile_shape.dims(),
+            full_shape.dims(),
+            axis
+        )));
+    }
+    let _ = checked_tile_range(start, tile_len, full_shape.dim(axis), 0, "scatter_axis")?;
     for n in 0..tile_shape.n {
         let dn = if axis == TensorAxis::N { start + n } else { n };
         for c in 0..tile_shape.c {
@@ -1223,31 +2149,37 @@ fn scatter_tensor_along_axis(
             }
         }
     }
+    Ok(())
 }
 
 fn execute_fused_spatial_tiled(
     graph: &H14Graph,
     schedule: &TileSchedule,
     axis: TensorAxis,
+    per_tile_cap: usize,
     host_bo: &BTreeMap<TensorId, Vec<f32>>,
     sram: &mut H14SramModel,
     op_executions: &mut usize,
 ) -> Result<BTreeMap<TensorId, Vec<f32>>, SimError> {
-
     let mut full_outputs: BTreeMap<TensorId, Vec<f32>> = BTreeMap::new();
     for &out_id in &graph.outputs {
-        let numel = graph
-            .require_tensor(out_id)?
-            .shape
-            .numel()
-            .ok_or_else(|| SimError::ShapeMismatch("output numel overflow".to_string()))?;
+        let out_shape = graph.require_tensor(out_id)?.shape;
+        let numel = checked_sim_numel(out_shape, "FusedSpatial output")?;
         full_outputs.insert(out_id, vec![0.0f32; numel]);
     }
 
     for tile in &schedule.tiles {
+        sram.set_bank_window(tile.sram_bank_base_offset, per_tile_cap)?;
         let mut sub_graph = graph.clone();
         for t in &mut sub_graph.tensors {
             if t.role != MemoryRole::Weight {
+                let _ = checked_tile_range(
+                    tile.m_range.start,
+                    tile.m_range.len,
+                    t.shape.dim(axis),
+                    tile.tile_index,
+                    "fused_spatial_m",
+                )?;
                 t.shape = t.shape.with_dim(axis, tile.m_range.len);
                 t.const_data_f32 = None;
             }
@@ -1268,7 +2200,7 @@ fn execute_fused_spatial_tiled(
                         axis,
                         tile.m_range.start,
                         tile.m_range.len,
-                    ),
+                    )?,
                 );
             }
         }
@@ -1287,7 +2219,7 @@ fn execute_fused_spatial_tiled(
                 tile.m_range.start,
                 tile_shape,
                 &tile_out[&out_id],
-            );
+            )?;
         }
     }
 
@@ -1301,12 +2233,14 @@ fn execute_fused_spatial_tiled(
 fn execute_per_op_tiled(
     graph: &H14Graph,
     schedule: &TileSchedule,
+    per_tile_cap: usize,
     host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
     sram: &mut H14SramModel,
     op_executions: &mut usize,
 ) -> Result<BTreeMap<TensorId, Vec<f32>>, SimError> {
-    // Persistent FP32 partial accumulators for K-split MatMulConv1x1 tiles.
-    let mut partial_f32: BTreeMap<NodeId, Vec<f32>> = BTreeMap::new();
+    let meta_map = graph_tensor_meta_map(graph);
+    // Metadata-only tracker for SRAM-resident K-split partial sums (NO host float bypass!).
+    let mut active_k_accum: Option<ActiveKAccum> = None;
 
     for tile in &schedule.tiles {
         verify_sram_allocations(
@@ -1314,6 +2248,7 @@ fn execute_per_op_tiled(
             tile.peak_sram_bytes,
             H14_SRAM_ALIGN_BYTES,
         )?;
+        sram.set_bank_window(tile.sram_bank_base_offset, per_tile_cap)?;
         if tile.op_end != tile.op_start + 1 || tile.op_start >= graph.nodes.len() {
             return Err(SimError::UnsupportedSchedule(format!(
                 "tile {} has unexpected op range {}..{}",
@@ -1322,27 +2257,154 @@ fn execute_per_op_tiled(
         }
         let node = &graph.nodes[tile.op_start];
 
-        match &node.op {
+        let opcode = node.op.opcode();
+        let resolve_alloc = |slot: OperandSlot, tid: TensorId| -> Result<(usize, usize), SimError> {
+            let a = find_tile_alloc(tile, opcode, slot, tid)?;
+            Ok((tile_phys_offset(tile, a)?, a.aligned_bytes))
+        };
+        let scratch_span = match tile
+            .sram_allocations
+            .iter()
+            .find(|a| a.kind == BufferKind::OpScratch && a.owner_node == Some(node.id))
+            .or_else(|| {
+                tile.sram_allocations
+                    .iter()
+                    .find(|a| a.kind == BufferKind::OpScratch && a.owner_node.is_none())
+            }) {
+            Some(sc) => Some((tile_phys_offset(tile, sc)?, sc.aligned_bytes)),
+            None => None,
+        };
+
+        let (op_for_tile, bindings) = match &node.op {
             H14Op::MatMulConv1x1(m) => {
-                execute_matmul_3d_tile(graph, node.id, m, tile, host_bo, &mut partial_f32, sram)?;
+                let dims = m.extract_dims(graph)?;
+                let is_last_k = tile.k_range.end() == dims.k;
+                let mut m_tile = *m;
+                if !is_last_k {
+                    m_tile.bias = None;
+                }
+                let src2 = match m_tile.bias {
+                    Some(bid) => Some(resolve_alloc(OperandSlot::Src2, bid)?),
+                    None => None,
+                };
+                (
+                    H14Op::MatMulConv1x1(m_tile),
+                    TileSramBindings {
+                        tile_index: tile.tile_index,
+                        m_range: tile.m_range,
+                        n_range: tile.n_range,
+                        k_range: tile.k_range,
+                        accumulate_partial: tile.accumulate_partial,
+                        src0: resolve_alloc(OperandSlot::Src0, m.input)?,
+                        src1: Some(resolve_alloc(OperandSlot::Src1, m.weight)?),
+                        src2,
+                        dst: resolve_alloc(OperandSlot::Dst, m.output)?,
+                        scratch: scratch_span,
+                    },
+                )
             }
-            H14Op::DepthwiseConv1d(dw) => {
-                execute_dwconv1d_channel_tile(graph, dw, tile, host_bo, sram)?;
-            }
-            H14Op::LayerNorm(ln) => {
-                execute_layernorm_slice_tile(graph, ln, tile, host_bo, sram)?;
-            }
-            H14Op::Softmax(sm) => {
-                execute_softmax_slice_tile(graph, sm, tile, host_bo, sram)?;
-            }
-            H14Op::Activation(act) => {
-                execute_activation_slice_tile(graph, act, tile, host_bo, sram)?;
-            }
-            H14Op::ResidualAdd(add) => {
-                execute_residual_add_slice_tile(graph, add, tile, host_bo, sram)?;
-            }
-        }
+            H14Op::DepthwiseConv1d(dw) => (
+                node.op.clone(),
+                TileSramBindings {
+                    tile_index: tile.tile_index,
+                    m_range: tile.m_range,
+                    n_range: tile.n_range,
+                    k_range: tile.k_range,
+                    accumulate_partial: false,
+                    src0: resolve_alloc(OperandSlot::Src0, dw.input)?,
+                    src1: Some(resolve_alloc(OperandSlot::Src1, dw.weight)?),
+                    src2: match dw.bias {
+                        Some(bid) => Some(resolve_alloc(OperandSlot::Src2, bid)?),
+                        None => None,
+                    },
+                    dst: resolve_alloc(OperandSlot::Dst, dw.output)?,
+                    scratch: scratch_span,
+                },
+            ),
+            H14Op::LayerNorm(ln) => (
+                node.op.clone(),
+                TileSramBindings {
+                    tile_index: tile.tile_index,
+                    m_range: tile.m_range,
+                    n_range: tile.n_range,
+                    k_range: tile.k_range,
+                    accumulate_partial: false,
+                    src0: resolve_alloc(OperandSlot::Src0, ln.input)?,
+                    src1: match ln.gamma {
+                        Some(gid) => Some(resolve_alloc(OperandSlot::Src1, gid)?),
+                        None => None,
+                    },
+                    src2: match ln.beta {
+                        Some(bid) => Some(resolve_alloc(OperandSlot::Src2, bid)?),
+                        None => None,
+                    },
+                    dst: resolve_alloc(OperandSlot::Dst, ln.output)?,
+                    scratch: scratch_span,
+                },
+            ),
+            H14Op::Softmax(sm) => (
+                node.op.clone(),
+                TileSramBindings {
+                    tile_index: tile.tile_index,
+                    m_range: tile.m_range,
+                    n_range: tile.n_range,
+                    k_range: tile.k_range,
+                    accumulate_partial: false,
+                    src0: resolve_alloc(OperandSlot::Src0, sm.input)?,
+                    src1: None,
+                    src2: None,
+                    dst: resolve_alloc(OperandSlot::Dst, sm.output)?,
+                    scratch: scratch_span,
+                },
+            ),
+            H14Op::Activation(act) => (
+                node.op.clone(),
+                TileSramBindings {
+                    tile_index: tile.tile_index,
+                    m_range: tile.m_range,
+                    n_range: tile.n_range,
+                    k_range: tile.k_range,
+                    accumulate_partial: false,
+                    src0: resolve_alloc(OperandSlot::Src0, act.input)?,
+                    src1: None,
+                    src2: None,
+                    dst: resolve_alloc(OperandSlot::Dst, act.output)?,
+                    scratch: scratch_span,
+                },
+            ),
+            H14Op::ResidualAdd(add) => (
+                node.op.clone(),
+                TileSramBindings {
+                    tile_index: tile.tile_index,
+                    m_range: tile.m_range,
+                    n_range: tile.n_range,
+                    k_range: tile.k_range,
+                    accumulate_partial: false,
+                    src0: resolve_alloc(OperandSlot::Src0, add.lhs)?,
+                    src1: Some(resolve_alloc(OperandSlot::Src1, add.rhs)?),
+                    src2: None,
+                    dst: resolve_alloc(OperandSlot::Dst, add.output)?,
+                    scratch: scratch_span,
+                },
+            ),
+        };
+
+        execute_per_op_with_bindings(
+            &meta_map,
+            node.id,
+            &op_for_tile,
+            &bindings,
+            host_bo,
+            &mut active_k_accum,
+            sram,
+        )?;
         *op_executions += 1;
+    }
+
+    if active_k_accum.is_some() {
+        return Err(SimError::UnsupportedSchedule(
+            "PerOp3d schedule ended with unfinished K-split accumulator".to_string(),
+        ));
     }
 
     let mut outputs = BTreeMap::new();
@@ -1357,24 +2419,156 @@ fn execute_per_op_tiled(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_matmul_3d_tile(
-    graph: &H14Graph,
+fn execute_per_op_with_bindings(
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
     node_id: NodeId,
-    op: &MatMulConv1x1Op,
-    tile: &ScheduledTile,
+    op: &H14Op,
+    bindings: &TileSramBindings,
     host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
-    partial_f32: &mut BTreeMap<NodeId, Vec<f32>>,
+    active_k_accum: &mut Option<ActiveKAccum>,
     sram: &mut H14SramModel,
 ) -> Result<(), SimError> {
-    let dims = op.extract_dims(graph)?;
-    let inp_d = graph.require_tensor(op.input)?;
-    let wt_d = graph.require_tensor(op.weight)?;
-    let out_d = graph.require_tensor(op.output)?;
+    if !bindings.accumulate_partial && active_k_accum.is_some() {
+        return Err(SimError::UnsupportedSchedule(format!(
+            "tile {} started without finalizing previous K-split accumulator",
+            bindings.tile_index
+        )));
+    }
+    match op {
+        H14Op::MatMulConv1x1(m) => {
+            execute_matmul_3d_tile(meta_map, node_id, m, bindings, host_bo, active_k_accum, sram)
+        }
+        H14Op::DepthwiseConv1d(dw) => {
+            execute_dwconv1d_channel_tile(meta_map, dw, bindings, host_bo, sram)
+        }
+        H14Op::LayerNorm(ln) => {
+            execute_layernorm_slice_tile(meta_map, ln, bindings, host_bo, sram)
+        }
+        H14Op::Softmax(sm) => execute_softmax_slice_tile(meta_map, sm, bindings, host_bo, sram),
+        H14Op::Activation(act) => {
+            execute_activation_slice_tile(meta_map, act, bindings, host_bo, sram)
+        }
+        H14Op::ResidualAdd(add) => {
+            execute_residual_add_slice_tile(meta_map, add, bindings, host_bo, sram)
+        }
+    }
+}
 
-    let (m0, cur_m) = (tile.m_range.start, tile.m_range.len);
-    let (n0, cur_n) = (tile.n_range.start, tile.n_range.len);
-    let (k0, cur_k) = (tile.k_range.start, tile.k_range.len);
-    let is_last_k = k0 + cur_k == dims.k;
+#[allow(clippy::too_many_arguments)]
+fn execute_matmul_3d_tile(
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
+    node_id: NodeId,
+    op: &MatMulConv1x1Op,
+    bindings: &TileSramBindings,
+    host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
+    active_k_accum: &mut Option<ActiveKAccum>,
+    sram: &mut H14SramModel,
+) -> Result<(), SimError> {
+    let inp_d = meta_map
+        .get(&op.input)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.input))?;
+    let wt_d = meta_map
+        .get(&op.weight)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.weight))?;
+    let out_d = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
+    let dims = matmul_dims_from_meta(op, inp_d.shape, wt_d.shape, out_d.shape)?;
+    match op.form {
+        MatMulForm::Conv1x1 => {
+            let expected_out =
+                TensorShape::nchw(inp_d.shape.n, wt_d.shape.n, inp_d.shape.h, inp_d.shape.w);
+            if wt_d.shape.c != dims.k
+                || wt_d.shape.h != 1
+                || wt_d.shape.w != 1
+                || out_d.shape != expected_out
+            {
+                return Err(SimError::ShapeMismatch(format!(
+                    "tile {} Conv1x1 incompatible tensor shapes",
+                    bindings.tile_index
+                )));
+            }
+        }
+        MatMulForm::MatMul => {
+            let (wt_k, wt_n) = if op.transpose_rhs {
+                (wt_d.shape.w, wt_d.shape.h)
+            } else {
+                (wt_d.shape.h, wt_d.shape.w)
+            };
+            let expected_out =
+                TensorShape::nchw(inp_d.shape.n, inp_d.shape.c, dims.m, wt_n);
+            if wt_k != dims.k
+                || (wt_d.shape.n != 1 && wt_d.shape.n != inp_d.shape.n)
+                || (wt_d.shape.c != 1 && wt_d.shape.c != inp_d.shape.c)
+                || out_d.shape != expected_out
+            {
+                return Err(SimError::ShapeMismatch(format!(
+                    "tile {} MatMul incompatible tensor shapes",
+                    bindings.tile_index
+                )));
+            }
+        }
+    }
+
+    let (m0, cur_m) = (bindings.m_range.start, bindings.m_range.len);
+    let (n0, cur_n) = (bindings.n_range.start, bindings.n_range.len);
+    let (k0, cur_k) = (bindings.k_range.start, bindings.k_range.len);
+    let _m_end = checked_tile_range(m0, cur_m, dims.m, bindings.tile_index, "m")?;
+    let n_end = checked_tile_range(n0, cur_n, dims.n, bindings.tile_index, "n")?;
+    let k_end = checked_tile_range(k0, cur_k, dims.k, bindings.tile_index, "k")?;
+    let is_last_k = k_end == dims.k;
+    let is_int8 = inp_d.dtype == DType::Int8 && wt_d.dtype == DType::Int8;
+
+    let (wt_off, wt_bytes) = bindings.src1.ok_or(SimError::MissingAllocation {
+        tile_index: bindings.tile_index,
+        tensor_id: op.weight,
+    })?;
+
+    // Validate K-split SRAM-resident accumulator offset and contiguous K-range invariance.
+    if bindings.accumulate_partial {
+        let (acc_off, acc_bytes) = bindings.scratch.ok_or_else(|| {
+            SimError::UnsupportedSchedule(format!(
+                "tile {} K-split accumulate_partial missing SRAM accumulator scratchpad",
+                bindings.tile_index
+            ))
+        })?;
+        let prev = active_k_accum.ok_or_else(|| {
+            SimError::UnsupportedSchedule(format!(
+                "tile {} set accumulate_partial without active K-split accumulator",
+                bindings.tile_index
+            ))
+        })?;
+        if prev.next_k_start != k0 {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} K-split range starts at k0={k0}, expected contiguous next_k_start={}",
+                bindings.tile_index, prev.next_k_start
+            )));
+        }
+        if prev.node_id != node_id
+            || prev.m_range != bindings.m_range
+            || prev.n_range != bindings.n_range
+            || prev.phys_sram_offset != acc_off
+            || prev.aligned_bytes != acc_bytes
+            || prev.is_int8 != is_int8
+        {
+            return Err(SimError::UnsupportedSchedule(format!(
+                "tile {} K-split accumulator shifted SRAM span from ({:#x}, {} B) to ({:#x}, {} B)",
+                bindings.tile_index,
+                prev.phys_sram_offset,
+                prev.aligned_bytes,
+                acc_off,
+                acc_bytes
+            )));
+        }
+    } else if k0 != 0 {
+        return Err(SimError::UnsupportedSchedule(format!(
+            "tile {} non-partial MatMul K-slice must start at k0=0, got k0={k0}",
+            bindings.tile_index
+        )));
+    }
 
     let inp_full = host_bo
         .get(&op.input)
@@ -1382,10 +2576,26 @@ fn execute_matmul_3d_tile(
     let wt_full = host_bo
         .get(&op.weight)
         .ok_or(SimError::MissingTensorData(op.weight))?;
+    let expected_inp_len = checked_sim_numel(inp_d.shape, "matmul input")?;
+    let expected_wt_len = checked_sim_numel(wt_d.shape, "matmul weight")?;
+    if inp_full.len() != expected_inp_len || wt_full.len() != expected_wt_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} MatMul host_bo length mismatch (inp={} vs {}, wt={} vs {})",
+            bindings.tile_index,
+            inp_full.len(),
+            expected_inp_len,
+            wt_full.len(),
+            expected_wt_len
+        )));
+    }
 
-    // Extract canonical [batch, 1, cur_m, cur_k] input tile and [1, 1, cur_n, cur_k] weight tile
-    // (or batched weight for MatMul if weight has batch/head > 1).
-    let mut inp_tile = vec![0.0f32; dims.batch * cur_m * cur_k];
+    let inp_tile_elems = dims
+        .batch
+        .checked_mul(cur_m)
+        .and_then(|v| v.checked_mul(cur_k))
+        .ok_or_else(|| SimError::ShapeMismatch("matmul inp_tile overflow".to_string()))?;
+    let inp_tile_elems = checked_sim_elem_count(inp_tile_elems, "matmul inp_tile")?;
+    let mut inp_tile = vec![0.0f32; inp_tile_elems];
     match op.form {
         MatMulForm::Conv1x1 => {
             let spatial = inp_d.shape.h * inp_d.shape.w;
@@ -1413,65 +2623,60 @@ fn execute_matmul_3d_tile(
         }
     }
 
-    let in_alloc = find_tile_alloc(tile, op.input, BufferKind::GraphInput)?;
-    let wt_alloc = find_tile_alloc(tile, op.weight, BufferKind::Weight)?;
-    let out_alloc = find_tile_alloc(tile, op.output, BufferKind::GraphOutput)?;
-    let acc_alloc = tile
-        .sram_allocations
-        .iter()
-        .find(|a| a.kind == BufferKind::OpScratch);
-
     let inp_tile_shape = TensorShape::nchw(dims.batch, 1, cur_m, cur_k);
-    sram.dma_load_tensor(in_alloc.sram_offset, inp_tile_shape, inp_d.dtype, &inp_tile)?;
-    let inp_sram = sram.read_tensor(in_alloc.sram_offset, inp_tile_shape, inp_d.dtype)?;
-
-    let out_numel = out_d.shape.numel().unwrap_or(0);
-    let partial_buf = partial_f32
-        .entry(node_id)
-        .or_insert_with(|| vec![0.0f32; out_numel]);
-
-    let is_int8 = inp_d.dtype == DType::Int8 && wt_d.dtype == DType::Int8;
     let wt_tile_shape = TensorShape::nchw(1, 1, cur_n, cur_k);
 
-    // Load bias tile into SRAM on final K tile if present.
-    let bias_sram = if is_last_k && let Some(bid) = op.bias {
-        let bd = graph.require_tensor(bid)?;
+    // DMA-load input and (on final K-tile) bias into SRAM BEFORE reading them back so any
+    // SRAM address aliasing immediately corrupts live bytes instead of being masked.
+    sram.dma_load_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        inp_tile_shape,
+        inp_d.dtype,
+        &inp_tile,
+    )?;
+
+    let bias_spec = if is_last_k
+        && let Some(bid) = op.bias
+    {
+        let bd = meta_map
+            .get(&bid)
+            .copied()
+            .ok_or(SimError::MissingTensorData(bid))?;
         let b_full = host_bo.get(&bid).ok_or(SimError::MissingTensorData(bid))?;
-        let b_slice = &b_full[n0..n0 + cur_n];
-        let b_alloc = find_tile_alloc(tile, bid, BufferKind::Weight)?;
+        if b_full.len() < n_end {
+            return Err(SimError::ShapeMismatch(format!(
+                "tile {} MatMul bias len {} < n_end {n_end}",
+                bindings.tile_index,
+                b_full.len()
+            )));
+        }
+        let (b_off, b_bytes) = bindings.src2.ok_or(SimError::MissingAllocation {
+            tile_index: bindings.tile_index,
+            tensor_id: bid,
+        })?;
         let b_shape = TensorShape::channel_vec(cur_n);
-        sram.dma_load_tensor(b_alloc.sram_offset, b_shape, bd.dtype, b_slice)?;
-        Some(sram.read_tensor(b_alloc.sram_offset, b_shape, bd.dtype)?)
+        sram.dma_load_tensor(b_off, b_bytes, b_shape, bd.dtype, &b_full[n0..n_end])?;
+        Some((b_off, b_bytes, b_shape, bd.dtype))
     } else {
         None
     };
 
-    // Compute per-batch (handles broadcast or per-(batch,head) MatMul weights).
-    let mut tile_acc = vec![0.0f32; dims.batch * cur_m * cur_n];
-    if tile.accumulate_partial {
-        for bh in 0..dims.batch {
-            for mi in 0..cur_m {
-                for ni in 0..cur_n {
-                    let full_idx = matmul_output_flat_index(
-                        op.form,
-                        out_d.shape,
-                        bh,
-                        m0 + mi,
-                        n0 + ni,
-                    );
-                    tile_acc[(bh * cur_m + mi) * cur_n + ni] = partial_buf[full_idx];
-                }
-            }
-        }
-    }
-    if let Some(acc_a) = acc_alloc {
-        sram.write_scratch_f32(acc_a.sram_offset, &tile_acc)?;
-        tile_acc = sram.read_scratch_f32(acc_a.sram_offset, tile_acc.len())?;
-    }
+    let acc_len = dims
+        .batch
+        .checked_mul(cur_m)
+        .and_then(|v| v.checked_mul(cur_n))
+        .ok_or_else(|| SimError::ShapeMismatch("matmul acc_len overflow".to_string()))?;
+    let acc_len = checked_sim_elem_count(acc_len, "matmul acc_len")?;
+    let wt_tile_elems = cur_n
+        .checked_mul(cur_k)
+        .ok_or_else(|| SimError::ShapeMismatch("matmul wt_tile overflow".to_string()))?;
+    let wt_tile_elems = checked_sim_elem_count(wt_tile_elems, "matmul wt_tile")?;
+    let mut tile_acc_i32 = Vec::new();
+    let mut tile_acc_f32 = Vec::new();
 
     for bh in 0..dims.batch {
-        // Build [cur_n, cur_k] weight tile for this batch slice.
-        let mut wt_tile = vec![0.0f32; cur_n * cur_k];
+        let mut wt_tile = vec![0.0f32; wt_tile_elems];
         match op.form {
             MatMulForm::Conv1x1 => {
                 for ni in 0..cur_n {
@@ -1502,25 +2707,58 @@ fn execute_matmul_3d_tile(
             }
         }
 
-        // DMA-load weight tile once (or per distinct batch weight) into H14 SRAM.
+        // DMA-load weight tile into SRAM before reading operands or partial accumulator.
         if bh == 0 || (op.form == MatMulForm::MatMul && (wt_d.shape.n > 1 || wt_d.shape.c > 1)) {
-            sram.dma_load_tensor(wt_alloc.sram_offset, wt_tile_shape, wt_d.dtype, &wt_tile)?;
+            sram.dma_load_tensor(wt_off, wt_bytes, wt_tile_shape, wt_d.dtype, &wt_tile)?;
         }
-        let wt_sram = sram.read_tensor(wt_alloc.sram_offset, wt_tile_shape, wt_d.dtype)?;
+
+        // Read operands and SRAM-resident accumulator AFTER all DMA loads for this K-tile so any
+        // SRAM clobbering of inputs, weights, bias, or partial sums is faithfully exposed.
+        let inp_sram = sram.read_tensor(
+            bindings.src0.0,
+            bindings.src0.1,
+            inp_tile_shape,
+            inp_d.dtype,
+        )?;
+        let wt_sram = sram.read_tensor(wt_off, wt_bytes, wt_tile_shape, wt_d.dtype)?;
+
+        if bh == 0 {
+            if is_int8 {
+                if bindings.accumulate_partial {
+                    let (acc_off, acc_bytes) = bindings.scratch.expect("checked above");
+                    tile_acc_i32 = sram.read_scratch_i32(acc_off, acc_bytes, acc_len)?;
+                } else {
+                    tile_acc_i32 = vec![0i32; acc_len];
+                    if let Some((acc_off, acc_bytes)) = bindings.scratch {
+                        sram.write_scratch_i32(acc_off, acc_bytes, &tile_acc_i32)?;
+                        tile_acc_i32 = sram.read_scratch_i32(acc_off, acc_bytes, acc_len)?;
+                    }
+                }
+            } else if bindings.accumulate_partial {
+                let (acc_off, acc_bytes) = bindings.scratch.expect("checked above");
+                tile_acc_f32 = sram.read_scratch_f32(acc_off, acc_bytes, acc_len)?;
+            } else {
+                tile_acc_f32 = vec![0.0f32; acc_len];
+                if let Some((acc_off, acc_bytes)) = bindings.scratch {
+                    sram.write_scratch_f32(acc_off, acc_bytes, &tile_acc_f32)?;
+                    tile_acc_f32 = sram.read_scratch_f32(acc_off, acc_bytes, acc_len)?;
+                }
+            }
+        }
 
         for mi in 0..cur_m {
             for ni in 0..cur_n {
                 let acc_slot = (bh * cur_m + mi) * cur_n + ni;
                 if is_int8 {
-                    let mut sum_i32 = 0i32;
+                    let mut sum_i32 = tile_acc_i32[acc_slot];
                     for ki in 0..cur_k {
                         let a = inp_sram[(bh * cur_m + mi) * cur_k + ki] as i32;
                         let w = wt_sram[ni * cur_k + ki] as i32;
                         sum_i32 = sum_i32.saturating_add(a * w);
                     }
-                    tile_acc[acc_slot] += sum_i32 as f32;
+                    tile_acc_i32[acc_slot] = sum_i32;
                 } else {
-                    let mut sum = tile_acc[acc_slot];
+                    let mut sum = tile_acc_f32[acc_slot];
                     for ki in 0..cur_k {
                         let a = inp_sram[(bh * cur_m + mi) * cur_k + ki];
                         let w = wt_sram[ni * cur_k + ki];
@@ -1530,7 +2768,7 @@ fn execute_matmul_3d_tile(
                             sum = quantize_f32_to_f16(sum + quantize_f32_to_f16(a * w));
                         }
                     }
-                    tile_acc[acc_slot] = sum;
+                    tile_acc_f32[acc_slot] = sum;
                 }
             }
         }
@@ -1542,51 +2780,91 @@ fn execute_matmul_3d_tile(
         .saturating_mul(cur_k as u64);
     sram.record_macs(is_int8, tile_macs);
 
-    if let Some(acc_a) = acc_alloc {
-        sram.write_scratch_f32(acc_a.sram_offset, &tile_acc)?;
+    // Persist partial sums strictly inside H14SramModel (zero host bypass).
+    if let Some((acc_off, acc_bytes)) = bindings.scratch {
+        if is_int8 {
+            sram.write_scratch_i32(acc_off, acc_bytes, &tile_acc_i32)?;
+        } else {
+            sram.write_scratch_f32(acc_off, acc_bytes, &tile_acc_f32)?;
+        }
     }
 
-    // Store updated partial sums back to persistent accumulator.
+    if !is_last_k {
+        let (acc_off, acc_bytes) = bindings.scratch.ok_or_else(|| {
+            SimError::UnsupportedSchedule(format!(
+                "tile {} non-last K-tile missing SRAM accumulator scratchpad",
+                bindings.tile_index
+            ))
+        })?;
+        *active_k_accum = Some(ActiveKAccum {
+            node_id,
+            m_range: bindings.m_range,
+            n_range: bindings.n_range,
+            next_k_start: k_end,
+            phys_sram_offset: acc_off,
+            aligned_bytes: acc_bytes,
+            is_int8,
+        });
+        return Ok(());
+    }
+
+    *active_k_accum = None;
+
+    // On final K tile: read bias from SRAM (after weight DMA), apply scale & bias, quantize into
+    // output SRAM buffer, and DMA-store to Host BO.
+    let bias_sram = match bias_spec {
+        Some((b_off, b_bytes, b_shape, b_dtype)) => {
+            Some(sram.read_tensor(b_off, b_bytes, b_shape, b_dtype)?)
+        }
+        None => None,
+    };
+
+    let mut out_tile = vec![0.0f32; acc_len];
+    for bh in 0..dims.batch {
+        for mi in 0..cur_m {
+            for ni in 0..cur_n {
+                let idx = (bh * cur_m + mi) * cur_n + ni;
+                let b_val = bias_sram.as_ref().map_or(0.0f32, |bv| bv[ni]);
+                let raw_acc = if is_int8 {
+                    tile_acc_i32[idx] as f32
+                } else {
+                    tile_acc_f32[idx]
+                };
+                let val = raw_acc * op.weight_scale + b_val;
+                out_tile[idx] = quantize_for_dtype(val, out_d.dtype);
+            }
+        }
+    }
+    if bias_sram.is_some() {
+        sram.record_elemwise(acc_len as u64);
+    }
+    let out_tile_shape = TensorShape::nchw(dims.batch, 1, cur_m, cur_n);
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        out_tile_shape,
+        out_d.dtype,
+        &out_tile,
+    )?;
+    let dma_out = sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, out_tile_shape, out_d.dtype)?;
+
+    let out_numel = checked_sim_numel(out_d.shape, "matmul output")?;
+    let out_full = host_bo
+        .entry(op.output)
+        .or_insert_with(|| vec![0.0f32; out_numel]);
+    if out_full.len() != out_numel {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} MatMul output buffer len {} != expected {out_numel}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
     for bh in 0..dims.batch {
         for mi in 0..cur_m {
             for ni in 0..cur_n {
                 let full_idx =
                     matmul_output_flat_index(op.form, out_d.shape, bh, m0 + mi, n0 + ni);
-                partial_buf[full_idx] = tile_acc[(bh * cur_m + mi) * cur_n + ni];
-            }
-        }
-    }
-
-    // On final K tile: apply scale & bias, quantize into output SRAM buffer, DMA-store to Host BO.
-    if is_last_k {
-        let mut out_tile = vec![0.0f32; dims.batch * cur_m * cur_n];
-        for bh in 0..dims.batch {
-            for mi in 0..cur_m {
-                for ni in 0..cur_n {
-                    let idx = (bh * cur_m + mi) * cur_n + ni;
-                    let b_val = bias_sram.as_ref().map_or(0.0f32, |bv| bv[ni]);
-                    let val = tile_acc[idx] * op.weight_scale + b_val;
-                    out_tile[idx] = quantize_for_dtype(val, out_d.dtype);
-                }
-            }
-        }
-        if bias_sram.is_some() {
-            sram.record_elemwise((dims.batch * cur_m * cur_n) as u64);
-        }
-        let out_tile_shape = TensorShape::nchw(dims.batch, 1, cur_m, cur_n);
-        sram.write_tensor(out_alloc.sram_offset, out_tile_shape, out_d.dtype, &out_tile)?;
-        let dma_out = sram.dma_store_tensor(out_alloc.sram_offset, out_tile_shape, out_d.dtype)?;
-
-        let out_full = host_bo
-            .entry(op.output)
-            .or_insert_with(|| vec![0.0f32; out_numel]);
-        for bh in 0..dims.batch {
-            for mi in 0..cur_m {
-                for ni in 0..cur_n {
-                    let full_idx =
-                        matmul_output_flat_index(op.form, out_d.shape, bh, m0 + mi, n0 + ni);
-                    out_full[full_idx] = dma_out[(bh * cur_m + mi) * cur_n + ni];
-                }
+                out_full[full_idx] = dma_out[(bh * cur_m + mi) * cur_n + ni];
             }
         }
     }
@@ -1611,17 +2889,37 @@ fn matmul_output_flat_index(
 }
 
 fn execute_dwconv1d_channel_tile(
-    graph: &H14Graph,
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
     op: &DepthwiseConv1dOp,
-    tile: &ScheduledTile,
+    bindings: &TileSramBindings,
     host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
     sram: &mut H14SramModel,
 ) -> Result<(), SimError> {
-    let inp_d = graph.require_tensor(op.input)?;
-    let wt_d = graph.require_tensor(op.weight)?;
-    let out_d = graph.require_tensor(op.output)?;
+    let inp_d = meta_map
+        .get(&op.input)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.input))?;
+    let wt_d = meta_map
+        .get(&op.weight)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.weight))?;
+    let out_d = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
 
-    let (c0, cur_c) = (tile.n_range.start, tile.n_range.len);
+    let (c0, cur_c) = (bindings.n_range.start, bindings.n_range.len);
+    let c_end = checked_tile_range(c0, cur_c, inp_d.shape.c, bindings.tile_index, "dwconv_c")?;
+    if inp_d.shape.n != out_d.shape.n
+        || inp_d.shape.c != out_d.shape.c
+        || inp_d.shape.h != out_d.shape.h
+        || wt_d.shape != TensorShape::nchw(inp_d.shape.c, 1, 1, op.kernel_size)
+    {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} DepthwiseConv1d incompatible tensor shapes",
+            bindings.tile_index
+        )));
+    }
     let inp_full = host_bo
         .get(&op.input)
         .ok_or(SimError::MissingTensorData(op.input))?;
@@ -1633,38 +2931,65 @@ fn execute_dwconv1d_channel_tile(
     let wt_tile_shape = TensorShape::nchw(cur_c, 1, 1, op.kernel_size);
     let out_tile_shape = TensorShape::nchw(out_d.shape.n, cur_c, out_d.shape.h, out_d.shape.w);
 
-    let inp_slice = slice_tensor_along_axis(inp_d.shape, inp_full, TensorAxis::C, c0, cur_c);
-    let wt_slice = slice_tensor_along_axis(wt_d.shape, wt_full, TensorAxis::N, c0, cur_c);
+    let inp_slice = slice_tensor_along_axis(inp_d.shape, inp_full, TensorAxis::C, c0, cur_c)?;
+    let wt_slice = slice_tensor_along_axis(wt_d.shape, wt_full, TensorAxis::N, c0, cur_c)?;
 
-    let in_alloc = find_tile_alloc(tile, op.input, BufferKind::GraphInput)?;
-    let wt_alloc = find_tile_alloc(tile, op.weight, BufferKind::Weight)?;
-    let out_alloc = find_tile_alloc(tile, op.output, BufferKind::GraphOutput)?;
+    let (wt_off, wt_bytes) = bindings.src1.ok_or(SimError::MissingAllocation {
+        tile_index: bindings.tile_index,
+        tensor_id: op.weight,
+    })?;
 
-    sram.dma_load_tensor(in_alloc.sram_offset, inp_tile_shape, inp_d.dtype, &inp_slice)?;
-    sram.dma_load_tensor(wt_alloc.sram_offset, wt_tile_shape, wt_d.dtype, &wt_slice)?;
+    sram.dma_load_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        inp_tile_shape,
+        inp_d.dtype,
+        &inp_slice,
+    )?;
+    sram.dma_load_tensor(wt_off, wt_bytes, wt_tile_shape, wt_d.dtype, &wt_slice)?;
 
-    let inp_sram = sram.read_tensor(in_alloc.sram_offset, inp_tile_shape, inp_d.dtype)?;
-    let wt_sram = sram.read_tensor(wt_alloc.sram_offset, wt_tile_shape, wt_d.dtype)?;
-
-    let bias_sram = match op.bias {
+    let bias_spec = match op.bias {
         Some(bid) => {
-            let bd = graph.require_tensor(bid)?;
+            let bd = meta_map
+                .get(&bid)
+                .copied()
+                .ok_or(SimError::MissingTensorData(bid))?;
             let b_full = host_bo.get(&bid).ok_or(SimError::MissingTensorData(bid))?;
-            let b_alloc = find_tile_alloc(tile, bid, BufferKind::Weight)?;
+            if b_full.len() < c_end {
+                return Err(SimError::ShapeMismatch(format!(
+                    "tile {} DepthwiseConv1d bias len {} < c_end {c_end}",
+                    bindings.tile_index,
+                    b_full.len()
+                )));
+            }
+            let (b_off, b_bytes) = bindings.src2.ok_or(SimError::MissingAllocation {
+                tile_index: bindings.tile_index,
+                tensor_id: bid,
+            })?;
             let b_shape = TensorShape::channel_vec(cur_c);
-            sram.dma_load_tensor(b_alloc.sram_offset, b_shape, bd.dtype, &b_full[c0..c0 + cur_c])?;
-            Some(sram.read_tensor(b_alloc.sram_offset, b_shape, bd.dtype)?)
+            sram.dma_load_tensor(b_off, b_bytes, b_shape, bd.dtype, &b_full[c0..c_end])?;
+            Some((b_off, b_bytes, b_shape, bd.dtype))
         }
         None => None,
     };
 
-    if let Some(scratch) = tile
-        .sram_allocations
-        .iter()
-        .find(|a| a.kind == BufferKind::OpScratch)
-    {
-        sram.touch_scratch(scratch.sram_offset, scratch.aligned_bytes)?;
+    if let Some((sc_off, sc_bytes)) = bindings.scratch {
+        sram.touch_scratch(sc_off, sc_bytes)?;
     }
+
+    let inp_sram = sram.read_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        inp_tile_shape,
+        inp_d.dtype,
+    )?;
+    let wt_sram = sram.read_tensor(wt_off, wt_bytes, wt_tile_shape, wt_d.dtype)?;
+    let bias_sram = match bias_spec {
+        Some((b_off, b_bytes, b_shape, b_dtype)) => {
+            Some(sram.read_tensor(b_off, b_bytes, b_shape, b_dtype)?)
+        }
+        None => None,
+    };
 
     let (out_vals, macs, elemwise) = compute_dwconv1d_h14(
         op,
@@ -1681,36 +3006,84 @@ fn execute_dwconv1d_channel_tile(
     sram.record_macs(is_int8, macs);
     sram.record_elemwise(elemwise);
 
-    sram.write_tensor(out_alloc.sram_offset, out_tile_shape, out_d.dtype, &out_vals)?;
-    let dma_out = sram.dma_store_tensor(out_alloc.sram_offset, out_tile_shape, out_d.dtype)?;
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        out_tile_shape,
+        out_d.dtype,
+        &out_vals,
+    )?;
+    let dma_out =
+        sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, out_tile_shape, out_d.dtype)?;
 
-    let out_numel = out_d.shape.numel().unwrap_or(0);
+    let out_numel = checked_sim_numel(out_d.shape, "dwconv1d output")?;
     let out_full = host_bo
         .entry(op.output)
         .or_insert_with(|| vec![0.0f32; out_numel]);
-    scatter_tensor_along_axis(out_d.shape, out_full, TensorAxis::C, c0, out_tile_shape, &dma_out);
+    if out_full.len() != out_numel {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} DepthwiseConv1d output len {} != expected {out_numel}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
+    scatter_tensor_along_axis(
+        out_d.shape,
+        out_full,
+        TensorAxis::C,
+        c0,
+        out_tile_shape,
+        &dma_out,
+    )?;
 
     Ok(())
 }
 
 fn execute_layernorm_slice_tile(
-    graph: &H14Graph,
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
     op: &LayerNormOp,
-    tile: &ScheduledTile,
+    bindings: &TileSramBindings,
     host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
     sram: &mut H14SramModel,
 ) -> Result<(), SimError> {
-    let inp_d = graph.require_tensor(op.input)?;
-    let out_d = graph.require_tensor(op.output)?;
+    let inp_d = meta_map
+        .get(&op.input)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.input))?;
+    let out_d = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
+    if inp_d.shape != out_d.shape {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} LayerNorm input/output shape mismatch",
+            bindings.tile_index
+        )));
+    }
+    let total_len = checked_sim_numel(inp_d.shape, "layernorm input")?;
     let inp_full = host_bo
         .get(&op.input)
         .ok_or(SimError::MissingTensorData(op.input))?;
-    let total_len = inp_full.len();
+    if inp_full.len() != total_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} LayerNorm input len {} != expected {total_len}",
+            bindings.tile_index,
+            inp_full.len()
+        )));
+    }
 
     let (outer, axis_len, inner) = axis_strides(inp_d.shape, op.axis);
-    let (s0, cur_s) = (tile.m_range.start, tile.m_range.len);
-    let mut slice_in = Vec::with_capacity(cur_s * axis_len);
-    for s in s0..s0 + cur_s {
+    let total_slices = outer
+        .checked_mul(inner)
+        .ok_or_else(|| SimError::ShapeMismatch("layernorm total_slices overflow".to_string()))?;
+    let (s0, cur_s) = (bindings.m_range.start, bindings.m_range.len);
+    let s_end = checked_tile_range(s0, cur_s, total_slices, bindings.tile_index, "ln_slices")?;
+    let slice_elems = cur_s
+        .checked_mul(axis_len)
+        .ok_or_else(|| SimError::ShapeMismatch("layernorm slice_elems overflow".to_string()))?;
+    let slice_elems = checked_sim_elem_count(slice_elems, "layernorm slice")?;
+    let mut slice_in = Vec::with_capacity(slice_elems);
+    for s in s0..s_end {
         let o = s / inner;
         let inn = s % inner;
         let base = o * axis_len * inner + inn;
@@ -1718,27 +3091,83 @@ fn execute_layernorm_slice_tile(
             slice_in.push(inp_full[base + a * inner]);
         }
     }
-    let _ = outer;
 
-    let in_alloc = find_tile_alloc(tile, op.input, BufferKind::GraphInput)?;
-    let out_alloc = find_tile_alloc(tile, op.output, BufferKind::GraphOutput)?;
-    let slice_shape = TensorShape::nchw(1, 1, 1, cur_s * axis_len);
-    sram.dma_load_tensor(in_alloc.sram_offset, slice_shape, inp_d.dtype, &slice_in)?;
-    let in_sram = sram.read_tensor(in_alloc.sram_offset, slice_shape, inp_d.dtype)?;
+    let slice_shape = TensorShape::nchw(1, 1, 1, slice_elems);
+    let param_shape = TensorShape::channel_vec(axis_len);
 
-    let gamma = match op.gamma {
+    // DMA-load input, gamma, and beta into their dedicated H14 SRAM slots (no host bypass!)
+    // BEFORE reading them back so any SRAM offset aliasing immediately corrupts live bytes.
+    sram.dma_load_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        slice_shape,
+        inp_d.dtype,
+        &slice_in,
+    )?;
+
+    let gamma_spec = match op.gamma {
         Some(gid) => {
-            let gd = graph.require_tensor(gid)?;
+            let gd = meta_map
+                .get(&gid)
+                .copied()
+                .ok_or(SimError::MissingTensorData(gid))?;
             let gv = host_bo.get(&gid).ok_or(SimError::MissingTensorData(gid))?;
-            Some(gv.iter().map(|&v| quantize_for_dtype(v, gd.dtype)).collect::<Vec<_>>())
+            if gv.len() != axis_len {
+                return Err(SimError::ShapeMismatch(format!(
+                    "tile {} LayerNorm gamma len {} != axis_len {axis_len}",
+                    bindings.tile_index,
+                    gv.len()
+                )));
+            }
+            let (g_off, g_bytes) = bindings.src1.ok_or(SimError::MissingAllocation {
+                tile_index: bindings.tile_index,
+                tensor_id: gid,
+            })?;
+            sram.dma_load_tensor(g_off, g_bytes, param_shape, gd.dtype, gv)?;
+            Some((g_off, g_bytes, gd.dtype))
         }
         None => None,
     };
-    let beta = match op.beta {
+    let beta_spec = match op.beta {
         Some(bid) => {
-            let bd = graph.require_tensor(bid)?;
-            let bv = host_bo.get(&bid).ok_or(SimError::MissingTensorData(bid))?;
-            Some(bv.iter().map(|&v| quantize_for_dtype(v, bd.dtype)).collect::<Vec<_>>())
+            let bd = meta_map
+                .get(&bid)
+                .copied()
+                .ok_or(SimError::MissingTensorData(bid))?;
+            let (b_off, b_bytes) = bindings.src2.ok_or(SimError::MissingAllocation {
+                tile_index: bindings.tile_index,
+                tensor_id: bid,
+            })?;
+            if op.beta != op.gamma {
+                let bv = host_bo.get(&bid).ok_or(SimError::MissingTensorData(bid))?;
+                if bv.len() != axis_len {
+                    return Err(SimError::ShapeMismatch(format!(
+                        "tile {} LayerNorm beta len {} != axis_len {axis_len}",
+                        bindings.tile_index,
+                        bv.len()
+                    )));
+                }
+                sram.dma_load_tensor(b_off, b_bytes, param_shape, bd.dtype, bv)?;
+            }
+            Some((b_off, b_bytes, bd.dtype))
+        }
+        None => None,
+    };
+
+    if let Some((sc_off, sc_bytes)) = bindings.scratch {
+        sram.touch_scratch(sc_off, sc_bytes)?;
+    }
+
+    let in_sram = sram.read_tensor(bindings.src0.0, bindings.src0.1, slice_shape, inp_d.dtype)?;
+    let gamma = match gamma_spec {
+        Some((g_off, g_bytes, g_dtype)) => {
+            Some(sram.read_tensor(g_off, g_bytes, param_shape, g_dtype)?)
+        }
+        None => None,
+    };
+    let beta = match beta_spec {
+        Some((b_off, b_bytes, b_dtype)) => {
+            Some(sram.read_tensor(b_off, b_bytes, param_shape, b_dtype)?)
         }
         None => None,
     };
@@ -1758,12 +3187,25 @@ fn execute_layernorm_slice_tile(
     );
     sram.record_elemwise((in_sram.len() as u64).saturating_mul(8));
 
-    sram.write_tensor(out_alloc.sram_offset, slice_shape, out_d.dtype, &out_vals)?;
-    let dma_out = sram.dma_store_tensor(out_alloc.sram_offset, slice_shape, out_d.dtype)?;
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        slice_shape,
+        out_d.dtype,
+        &out_vals,
+    )?;
+    let dma_out = sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, slice_shape, out_d.dtype)?;
 
     let out_full = host_bo
         .entry(op.output)
         .or_insert_with(|| vec![0.0f32; total_len]);
+    if out_full.len() != total_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} LayerNorm output len {} != expected {total_len}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
     for local_s in 0..cur_s {
         let s = s0 + local_s;
         let o = s / inner;
@@ -1777,23 +3219,50 @@ fn execute_layernorm_slice_tile(
 }
 
 fn execute_softmax_slice_tile(
-    graph: &H14Graph,
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
     op: &SoftmaxOp,
-    tile: &ScheduledTile,
+    bindings: &TileSramBindings,
     host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
     sram: &mut H14SramModel,
 ) -> Result<(), SimError> {
-    let inp_d = graph.require_tensor(op.input)?;
-    let out_d = graph.require_tensor(op.output)?;
+    let inp_d = meta_map
+        .get(&op.input)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.input))?;
+    let out_d = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
+    if inp_d.shape != out_d.shape {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} Softmax input/output shape mismatch",
+            bindings.tile_index
+        )));
+    }
+    let total_len = checked_sim_numel(inp_d.shape, "softmax input")?;
     let inp_full = host_bo
         .get(&op.input)
         .ok_or(SimError::MissingTensorData(op.input))?;
-    let total_len = inp_full.len();
+    if inp_full.len() != total_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} Softmax input len {} != expected {total_len}",
+            bindings.tile_index,
+            inp_full.len()
+        )));
+    }
 
-    let (_outer, axis_len, inner) = axis_strides(inp_d.shape, op.axis);
-    let (s0, cur_s) = (tile.m_range.start, tile.m_range.len);
-    let mut slice_in = Vec::with_capacity(cur_s * axis_len);
-    for s in s0..s0 + cur_s {
+    let (outer, axis_len, inner) = axis_strides(inp_d.shape, op.axis);
+    let total_slices = outer
+        .checked_mul(inner)
+        .ok_or_else(|| SimError::ShapeMismatch("softmax total_slices overflow".to_string()))?;
+    let (s0, cur_s) = (bindings.m_range.start, bindings.m_range.len);
+    let s_end = checked_tile_range(s0, cur_s, total_slices, bindings.tile_index, "sm_slices")?;
+    let slice_elems = cur_s
+        .checked_mul(axis_len)
+        .ok_or_else(|| SimError::ShapeMismatch("softmax slice_elems overflow".to_string()))?;
+    let slice_elems = checked_sim_elem_count(slice_elems, "softmax slice")?;
+    let mut slice_in = Vec::with_capacity(slice_elems);
+    for s in s0..s_end {
         let o = s / inner;
         let inn = s % inner;
         let base = o * axis_len * inner + inn;
@@ -1802,11 +3271,18 @@ fn execute_softmax_slice_tile(
         }
     }
 
-    let in_alloc = find_tile_alloc(tile, op.input, BufferKind::GraphInput)?;
-    let out_alloc = find_tile_alloc(tile, op.output, BufferKind::GraphOutput)?;
-    let slice_shape = TensorShape::nchw(1, 1, 1, cur_s * axis_len);
-    sram.dma_load_tensor(in_alloc.sram_offset, slice_shape, inp_d.dtype, &slice_in)?;
-    let in_sram = sram.read_tensor(in_alloc.sram_offset, slice_shape, inp_d.dtype)?;
+    let slice_shape = TensorShape::nchw(1, 1, 1, slice_elems);
+    sram.dma_load_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        slice_shape,
+        inp_d.dtype,
+        &slice_in,
+    )?;
+    if let Some((sc_off, sc_bytes)) = bindings.scratch {
+        sram.touch_scratch(sc_off, sc_bytes)?;
+    }
+    let in_sram = sram.read_tensor(bindings.src0.0, bindings.src0.1, slice_shape, inp_d.dtype)?;
 
     let scale = f64::from(op.scale);
     let h_dim = inp_d.shape.h;
@@ -1844,12 +3320,25 @@ fn execute_softmax_slice_tile(
     }
 
     sram.record_elemwise((in_sram.len() as u64).saturating_mul(6));
-    sram.write_tensor(out_alloc.sram_offset, slice_shape, out_d.dtype, &out_vals)?;
-    let dma_out = sram.dma_store_tensor(out_alloc.sram_offset, slice_shape, out_d.dtype)?;
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        slice_shape,
+        out_d.dtype,
+        &out_vals,
+    )?;
+    let dma_out = sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, slice_shape, out_d.dtype)?;
 
     let out_full = host_bo
         .entry(op.output)
         .or_insert_with(|| vec![0.0f32; total_len]);
+    if out_full.len() != total_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} Softmax output len {} != expected {total_len}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
     for local_s in 0..cur_s {
         let s = s0 + local_s;
         let o = s / inner;
@@ -1863,26 +3352,50 @@ fn execute_softmax_slice_tile(
 }
 
 fn execute_activation_slice_tile(
-    graph: &H14Graph,
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
     op: &ActivationOp,
-    tile: &ScheduledTile,
+    bindings: &TileSramBindings,
     host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
     sram: &mut H14SramModel,
 ) -> Result<(), SimError> {
-    let inp_d = graph.require_tensor(op.input)?;
-    let out_d = graph.require_tensor(op.output)?;
+    let inp_d = meta_map
+        .get(&op.input)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.input))?;
+    let out_d = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
+    if inp_d.shape != out_d.shape {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} Activation input/output shape mismatch",
+            bindings.tile_index
+        )));
+    }
+    let total_len = checked_sim_numel(inp_d.shape, "activation input")?;
     let inp_full = host_bo
         .get(&op.input)
         .ok_or(SimError::MissingTensorData(op.input))?;
-    let total_len = inp_full.len();
+    if inp_full.len() != total_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} Activation input len {} != expected {total_len}",
+            bindings.tile_index,
+            inp_full.len()
+        )));
+    }
 
-    let (e0, cur) = (tile.m_range.start, tile.m_range.len);
-    let in_alloc = find_tile_alloc(tile, op.input, BufferKind::GraphInput)?;
-    let out_alloc = find_tile_alloc(tile, op.output, BufferKind::GraphOutput)?;
+    let (e0, cur) = (bindings.m_range.start, bindings.m_range.len);
+    let e_end = checked_tile_range(e0, cur, total_len, bindings.tile_index, "act_elems")?;
     let slice_shape = TensorShape::nchw(1, 1, 1, cur);
 
-    sram.dma_load_tensor(in_alloc.sram_offset, slice_shape, inp_d.dtype, &inp_full[e0..e0 + cur])?;
-    let in_sram = sram.read_tensor(in_alloc.sram_offset, slice_shape, inp_d.dtype)?;
+    sram.dma_load_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        slice_shape,
+        inp_d.dtype,
+        &inp_full[e0..e_end],
+    )?;
+    let in_sram = sram.read_tensor(bindings.src0.0, bindings.src0.1, slice_shape, inp_d.dtype)?;
 
     let out_vals: Vec<f32> = in_sram
         .iter()
@@ -1896,87 +3409,176 @@ fn execute_activation_slice_tile(
     };
     sram.record_elemwise((cur as u64).saturating_mul(ops_per));
 
-    sram.write_tensor(out_alloc.sram_offset, slice_shape, out_d.dtype, &out_vals)?;
-    let dma_out = sram.dma_store_tensor(out_alloc.sram_offset, slice_shape, out_d.dtype)?;
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        slice_shape,
+        out_d.dtype,
+        &out_vals,
+    )?;
+    let dma_out = sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, slice_shape, out_d.dtype)?;
 
     let out_full = host_bo
         .entry(op.output)
         .or_insert_with(|| vec![0.0f32; total_len]);
-    out_full[e0..e0 + cur].copy_from_slice(&dma_out);
+    if out_full.len() != total_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} Activation output len {} != expected {total_len}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
+    out_full[e0..e_end].copy_from_slice(&dma_out);
     Ok(())
 }
 
 fn execute_residual_add_slice_tile(
-    graph: &H14Graph,
+    meta_map: &BTreeMap<TensorId, TensorMeta>,
     op: &ResidualAddOp,
-    tile: &ScheduledTile,
+    bindings: &TileSramBindings,
     host_bo: &mut BTreeMap<TensorId, Vec<f32>>,
     sram: &mut H14SramModel,
 ) -> Result<(), SimError> {
-    let ld = graph.require_tensor(op.lhs)?;
-    let rd = graph.require_tensor(op.rhs)?;
-    let od = graph.require_tensor(op.output)?;
+    let ld = meta_map
+        .get(&op.lhs)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.lhs))?;
+    let rd = meta_map
+        .get(&op.rhs)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.rhs))?;
+    let od = meta_map
+        .get(&op.output)
+        .copied()
+        .ok_or(SimError::MissingTensorData(op.output))?;
+    if ld.shape != od.shape {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} ResidualAdd lhs/output shape mismatch",
+            bindings.tile_index
+        )));
+    }
+    let lhs_len = checked_sim_numel(ld.shape, "residual_add lhs")?;
+    let rhs_len = checked_sim_numel(rd.shape, "residual_add rhs")?;
     let lhs_full = host_bo
         .get(&op.lhs)
         .ok_or(SimError::MissingTensorData(op.lhs))?;
-    let lhs_len = lhs_full.len();
     let rhs_full = host_bo
         .get(&op.rhs)
         .ok_or(SimError::MissingTensorData(op.rhs))?;
+    if lhs_full.len() != lhs_len || rhs_full.len() != rhs_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} ResidualAdd host_bo length mismatch",
+            bindings.tile_index
+        )));
+    }
+    let same_shape_rhs = rd.shape == ld.shape;
+    if !same_shape_rhs
+        && !((rd.shape.n == 1 || rd.shape.n == ld.shape.n)
+            && (rd.shape.c == 1 || rd.shape.c == ld.shape.c)
+            && (rd.shape.h == 1 || rd.shape.h == ld.shape.h)
+            && (rd.shape.w == 1 || rd.shape.w == ld.shape.w))
+    {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} ResidualAdd rhs {:?} not broadcast-compatible with lhs {:?}",
+            bindings.tile_index,
+            rd.shape.dims(),
+            ld.shape.dims()
+        )));
+    }
 
-    let (e0, cur) = (tile.m_range.start, tile.m_range.len);
-    let in_alloc = find_tile_alloc(tile, op.lhs, BufferKind::GraphInput)?;
-    let out_alloc = find_tile_alloc(tile, op.output, BufferKind::GraphOutput)?;
+    let (e0, cur) = (bindings.m_range.start, bindings.m_range.len);
+    let e_end = checked_tile_range(e0, cur, lhs_len, bindings.tile_index, "add_elems")?;
     let slice_shape = TensorShape::nchw(1, 1, 1, cur);
 
-    sram.dma_load_tensor(in_alloc.sram_offset, slice_shape, ld.dtype, &lhs_full[e0..e0 + cur])?;
-    let lhs_sram = sram.read_tensor(in_alloc.sram_offset, slice_shape, ld.dtype)?;
+    // DMA-load both lhs and rhs into their dedicated H14 SRAM slots (no host bypass!)
+    // BEFORE reading them back so any src0/src1 SRAM aliasing corrupts live bytes.
+    sram.dma_load_tensor(
+        bindings.src0.0,
+        bindings.src0.1,
+        slice_shape,
+        ld.dtype,
+        &lhs_full[e0..e_end],
+    )?;
+
+    let (rhs_off, rhs_bytes) = bindings.src1.ok_or(SimError::MissingAllocation {
+        tile_index: bindings.tile_index,
+        tensor_id: op.rhs,
+    })?;
+    let rhs_sram_shape = if same_shape_rhs {
+        slice_shape
+    } else {
+        rd.shape
+    };
+    if op.rhs != op.lhs {
+        let rhs_payload: &[f32] = if same_shape_rhs {
+            &rhs_full[e0..e_end]
+        } else {
+            rhs_full
+        };
+        sram.dma_load_tensor(rhs_off, rhs_bytes, rhs_sram_shape, rd.dtype, rhs_payload)?;
+    }
+
+    let lhs_sram = sram.read_tensor(bindings.src0.0, bindings.src0.1, slice_shape, ld.dtype)?;
+    let rhs_sram = sram.read_tensor(rhs_off, rhs_bytes, rhs_sram_shape, rd.dtype)?;
 
     let ls = ld.shape;
     let rs = rd.shape;
     let mut out_vals = vec![0.0f32; cur];
     for (local_i, slot) in out_vals.iter_mut().enumerate() {
-        let flat = e0 + local_i;
-        let w = flat % ls.w;
-        let tmp = flat / ls.w;
-        let h = tmp % ls.h;
-        let tmp = tmp / ls.h;
-        let c = tmp % ls.c;
-        let n = tmp / ls.c;
-        let rn = if rs.n == 1 { 0 } else { n };
-        let rc = if rs.c == 1 { 0 } else { c };
-        let rh = if rs.h == 1 { 0 } else { h };
-        let rw = if rs.w == 1 { 0 } else { w };
-        let rhs_val = quantize_for_dtype(rhs_full[rs.flat_index(rn, rc, rh, rw)], rd.dtype);
+        let rhs_val = if same_shape_rhs {
+            rhs_sram[local_i]
+        } else {
+            let flat = e0 + local_i;
+            let w = flat % ls.w;
+            let tmp = flat / ls.w;
+            let h = tmp % ls.h;
+            let tmp = tmp / ls.h;
+            let c = tmp % ls.c;
+            let n = tmp / ls.c;
+            let rn = if rs.n == 1 { 0 } else { n };
+            let rc = if rs.c == 1 { 0 } else { c };
+            let rh = if rs.h == 1 { 0 } else { h };
+            let rw = if rs.w == 1 { 0 } else { w };
+            rhs_sram[rs.flat_index(rn, rc, rh, rw)]
+        };
         *slot = quantize_for_dtype(op.alpha * lhs_sram[local_i] + op.beta * rhs_val, od.dtype);
     }
 
     sram.record_elemwise((cur as u64).saturating_mul(3));
-    sram.write_tensor(out_alloc.sram_offset, slice_shape, od.dtype, &out_vals)?;
-    let dma_out = sram.dma_store_tensor(out_alloc.sram_offset, slice_shape, od.dtype)?;
+    sram.write_tensor(
+        bindings.dst.0,
+        bindings.dst.1,
+        slice_shape,
+        od.dtype,
+        &out_vals,
+    )?;
+    let dma_out = sram.dma_store_tensor(bindings.dst.0, bindings.dst.1, slice_shape, od.dtype)?;
 
     let out_full = host_bo
         .entry(op.output)
         .or_insert_with(|| vec![0.0f32; lhs_len]);
-    out_full[e0..e0 + cur].copy_from_slice(&dma_out);
+    if out_full.len() != lhs_len {
+        return Err(SimError::ShapeMismatch(format!(
+            "tile {} ResidualAdd output len {} != expected {lhs_len}",
+            bindings.tile_index,
+            out_full.len()
+        )));
+    }
+    out_full[e0..e_end].copy_from_slice(&dma_out);
     Ok(())
 }
 
 fn find_tile_alloc(
     tile: &ScheduledTile,
+    opcode: OpOpcode,
+    slot: OperandSlot,
     tid: TensorId,
-    fallback_kind: BufferKind,
 ) -> Result<&SramAllocation, SimError> {
-    if let Some(a) = tile.sram_allocations.iter().find(|a| a.tensor_id == Some(tid)) {
-        return Ok(a);
-    }
-    if let Some(a) = tile.sram_allocations.iter().find(|a| a.kind == fallback_kind) {
-        return Ok(a);
-    }
-    Err(SimError::MissingAllocation {
-        tile_index: tile.tile_index,
-        tensor_id: tid,
-    })
+    tile.allocation_for_operand(TileStrategy::PerOp3d, opcode, slot, tid)
+        .ok_or(SimError::MissingAllocation {
+            tile_index: tile.tile_index,
+            tensor_id: tid,
+        })
 }
 
 // ============================================================================
@@ -2351,6 +3953,7 @@ fn verify_one_sim_case(
     let hwx = compile_and_emit(graph, &sched, &EmitConfig::m2_h14_default())?;
     let decoded = decode_hwx(hwx.as_bytes())?;
     let sim = simulate_scheduled_graph(graph, &sched, inputs)?;
+    let hwx_sim = simulate_hwx(&decoded, inputs, sched_cfg)?;
 
     let fp32_ref = eval_graph(graph, inputs, EvalPrecision::Fp32Reference)?;
     let fp16_ref = eval_graph(graph, inputs, EvalPrecision::H14Fp16AccumFp32)?;
@@ -2369,6 +3972,8 @@ fn verify_one_sim_case(
     .map_err(|e| SimError::ShapeMismatch(e.to_string()))?;
 
     let passed = sim.metrics.meets_h14_guardrails()
+        && hwx_sim.metrics.meets_h14_guardrails()
+        && hwx_sim.outputs == sim.outputs
         && decoded.fits_within_32mib_zero_vram()
         && vs_fp16.max_f16_ulp == 0
         && vs_fp16.exact_bit_match
@@ -2702,10 +4307,16 @@ mod tests {
         let tiled_sched = schedule_graph(&g, &tiled_cfg).unwrap();
         assert!(tiled_sched.report.is_tiled && tiled_sched.tiles.len() >= 2);
         let tiled_sim = simulate_scheduled_graph(&g, &tiled_sched, &ins).unwrap();
+        let tiled_hwx = compile_and_emit(&g, &tiled_sched, &EmitConfig::m2_h14_default()).unwrap();
+        let tiled_dec = decode_hwx(tiled_hwx.as_bytes()).unwrap();
+        let tiled_hwx_sim = simulate_hwx(&tiled_dec, &ins, &tiled_cfg).unwrap();
 
         assert_eq!(tiled_sim.outputs[&y_id], untiled_sim.outputs[&y_id]);
+        assert_eq!(tiled_hwx_sim.outputs[&y_id], untiled_sim.outputs[&y_id]);
         assert!(tiled_sim.metrics.meets_h14_guardrails());
+        assert!(tiled_hwx_sim.metrics.meets_h14_guardrails());
         assert!(tiled_sim.metrics.peak_sram_bytes <= 64 * 1024);
+        assert!(tiled_hwx_sim.metrics.peak_sram_bytes <= 64 * 1024);
         assert_eq!(tiled_sim.metrics.agx_gpu_vram_bytes, 0);
     }
 
@@ -2714,26 +4325,457 @@ mod tests {
         let mut sram = H14SramModel::m2_h14_32mib();
         // Unaligned offset rejected.
         assert!(matches!(
-            sram.write_tensor(16, TensorShape::channel_vec(16), DType::Fp16, &[0.0; 16]),
+            sram.write_tensor(16, 64, TensorShape::channel_vec(16), DType::Fp16, &[0.0; 16]),
             Err(SimError::SramAlignmentViolation {
                 offset: 16,
                 align: 64
+            })
+        ));
+        // Mixed-dtype overrun: 32 x Fp32 needs 128 B, MUST fail when slot is only 64 B.
+        assert!(matches!(
+            sram.write_tensor(0, 64, TensorShape::channel_vec(32), DType::Fp32, &[1.0; 32]),
+            Err(SimError::SramOutOfBounds {
+                offset: 0,
+                len: 128,
+                capacity: 64
             })
         ));
         // Access crossing 32 MiB boundary rejected.
         assert!(matches!(
             sram.write_tensor(
                 H14_SIM_SRAM_BYTES - 64,
+                256,
                 TensorShape::seq_channels(1, 2, 32),
                 DType::Fp16,
                 &[0.0; 64]
             ),
             Err(SimError::SramOutOfBounds { .. })
         ));
+        // Bank window enforcement rejects writes outside [base, base + len).
+        sram.set_bank_window(4096, 4096).unwrap();
+        assert!(matches!(
+            sram.write_tensor(0, 64, TensorShape::channel_vec(16), DType::Fp16, &[0.0; 16]),
+            Err(SimError::SramOutOfBounds { .. })
+        ));
+        sram.write_tensor(4096, 64, TensorShape::channel_vec(16), DType::Fp16, &[0.0; 16])
+            .unwrap();
+        sram.clear_bank_window();
         // Over-32 MiB capacity rejected at construction.
         assert!(matches!(
             H14SramModel::new(H14_SIM_SRAM_BYTES + 64),
             Err(SimError::SramOutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn roofline_high_dynamic_power_reports_uncapped_envelope_violation() {
+        let mut model = H14RooflineModel::m2_h14_default();
+        model.pj_per_fp16_mac = 200.0; // artificially high dynamic energy per MAC
+        let counters = SimMetricsCounters {
+            fp16_mac_ops: 2_000_000,
+            int8_mac_ops: 0,
+            elementwise_ops: 0,
+            total_dma_in_bytes: 65_536,
+            total_dma_out_bytes: 65_536,
+            total_sram_read_bytes: 131_072,
+            total_sram_write_bytes: 65_536,
+        };
+        let est = model.evaluate(&counters);
+        assert!(
+            est.estimated_active_power_w > H14_MAX_ACTIVE_POWER_W,
+            "uncapped dynamic power must exceed 3.5 W, got {} W",
+            est.estimated_active_power_w
+        );
+        assert!(!est.within_power_envelope);
+        assert!(
+            est.energy_per_run_uj > H14_MAX_ACTIVE_POWER_W * est.total_latency_us,
+            "energy must reflect true uncapped dynamic energy, not clamped power"
+        );
+    }
+
+    #[test]
+    fn simulate_hwx_executes_decoded_tds_directly_and_detects_corrupted_td_offset() {
+        // Build a biased K-split MatMul under PerOp3d.
+        let mut b = H14GraphBuilder::new("hwx_direct_td_test");
+        let a = b
+            .input("a", TensorShape::matrix2d(4, 100), DType::Fp16)
+            .unwrap();
+        let w = b
+            .weight(
+                "w",
+                TensorShape::matrix2d(64, 100),
+                DType::Fp16,
+                Some(deterministic_weights_f32(0x4141, 64 * 100, 0.25)),
+            )
+            .unwrap();
+        let bias = b
+            .weight(
+                "b",
+                TensorShape::nchw(1, 1, 1, 64),
+                DType::Fp16,
+                Some(deterministic_weights_f32(0x4242, 64, 1.5)),
+            )
+            .unwrap();
+        let y = b
+            .matmul("mm", a, w, Some(bias), true, 1.0, DType::Fp16)
+            .unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+        let mut ins = BTreeMap::new();
+        ins.insert(a, deterministic_weights_f32(0x4343, 4 * 100, 0.7));
+
+        let cfg = SchedulerConfig::with_sram_budget(4096);
+        let sched = schedule_graph(&g, &cfg).unwrap();
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+        let decoded = decode_hwx(hwx.as_bytes()).unwrap();
+
+        let ref_sim = simulate_scheduled_graph(&g, &sched, &ins).unwrap();
+        let hwx_sim = simulate_hwx(&decoded, &ins, &cfg).unwrap();
+        assert_eq!(hwx_sim.outputs[&y], ref_sim.outputs[&y]);
+
+        // 1. Corrupt a TD's dst_sram_offset to 32 MiB - 64 -> must fail hard.
+        let mut oob = decoded.clone();
+        oob.task_descriptors[0].dst_sram_offset = (H14_SIM_SRAM_BYTES - 64) as u32;
+        assert!(simulate_hwx(&oob, &ins, &cfg).is_err());
+
+        // 2. Corrupt the final K-tile TD so src2 (bias) aliases src1 (weight) inside valid SRAM:
+        //    simulate_hwx MUST observe the corrupted bytes (NOT bypass via reconstruct_graph).
+        let mut aliased = decoded.clone();
+        let final_td = aliased
+            .task_descriptors
+            .iter_mut()
+            .find(|td| td.src2_tensor_id != HWX_NO_ID)
+            .expect("must have final K-tile TD with bias");
+        assert_ne!(final_td.src2_sram_offset, final_td.src1_sram_offset);
+        final_td.src2_sram_offset = final_td.src1_sram_offset;
+        let bad_sim = simulate_hwx(&aliased, &ins, &cfg).unwrap();
+        assert_ne!(
+            bad_sim.outputs[&y], ref_sim.outputs[&y],
+            "simulate_hwx must execute decoded TD offsets directly so aliased src2 corrupts output"
+        );
+    }
+
+    #[test]
+    fn k_split_int8_and_fp16_matmul_accumulate_in_sram_without_clobbering() {
+        // 1. INT8 K-split where first K-half reaches +17,532,223 (> 2^24, odd!) and second
+        //    K-half cancels it back to 0. Exact i32 accumulation gives 0.0; f32 accumulation
+        //    would round +17,532,223 -> +17,532,224.0 and produce +1.0!
+        let k_half = 1088usize;
+        let k_total = k_half * 2;
+        let mut b = H14GraphBuilder::new("int8_ksplit_exact_i32");
+        let a = b
+            .input("a", TensorShape::matrix2d(2, k_total), DType::Int8)
+            .unwrap();
+        let mut w_vals = vec![0.0f32; 4 * k_total];
+        let mut a_vals = vec![0.0f32; 2 * k_total];
+        for m in 0..2 {
+            for k in 0..1087 {
+                a_vals[m * k_total + k] = 127.0;
+                a_vals[m * k_total + k_half + k] = 127.0;
+            }
+        }
+        for n in 0..4 {
+            for k in 0..1087 {
+                w_vals[n * k_total + k] = 127.0;
+                w_vals[n * k_total + k_half + k] = -127.0;
+            }
+        }
+        let w = b
+            .weight("w", TensorShape::matrix2d(4, k_total), DType::Int8, Some(w_vals))
+            .unwrap();
+        let y = b.matmul("mm", a, w, None, true, 1.0, DType::Fp16).unwrap();
+        b.mark_output(y).unwrap();
+        let g_i8 = b.build().unwrap();
+        let mut ins_i8 = BTreeMap::new();
+        ins_i8.insert(a, a_vals);
+
+        let cfg = SchedulerConfig::with_sram_budget(4096);
+        let sched = schedule_graph(&g_i8, &cfg).unwrap();
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(
+            sched.tiles.iter().any(|t| t.accumulate_partial),
+            "must split K across multiple tiles"
+        );
+        let hwx = compile_and_emit(&g_i8, &sched, &EmitConfig::m2_h14_default()).unwrap();
+        let decoded = decode_hwx(hwx.as_bytes()).unwrap();
+
+        let ref_eval = eval_graph(&g_i8, &ins_i8, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        let sim_sched = simulate_scheduled_graph(&g_i8, &sched, &ins_i8).unwrap();
+        let sim_bin = simulate_hwx(&decoded, &ins_i8, &cfg).unwrap();
+        assert_eq!(ref_eval[&y], vec![0.0f32; 8]);
+        assert_eq!(sim_sched.outputs[&y], ref_eval[&y]);
+        assert_eq!(sim_bin.outputs[&y], ref_eval[&y]);
+
+        // 2. FP16 K-split with non-power-of-two tail K=100 + double-buffered PingPong.
+        let mut b2 = H14GraphBuilder::new("fp16_ksplit_pingpong");
+        let a2 = b2
+            .input("a", TensorShape::matrix2d(4, 100), DType::Fp16)
+            .unwrap();
+        let w2 = b2
+            .weight(
+                "w",
+                TensorShape::matrix2d(64, 100),
+                DType::Fp16,
+                Some(deterministic_weights_f32(0x6161, 64 * 100, 0.2)),
+            )
+            .unwrap();
+        let bias2 = b2
+            .weight(
+                "b",
+                TensorShape::nchw(1, 1, 1, 64),
+                DType::Fp16,
+                Some(deterministic_weights_f32(0x6262, 64, 0.3)),
+            )
+            .unwrap();
+        let y2 = b2
+            .matmul("mm", a2, w2, Some(bias2), true, 1.0, DType::Fp16)
+            .unwrap();
+        b2.mark_output(y2).unwrap();
+        let g_fp16 = b2.build().unwrap();
+        let mut ins_fp16 = BTreeMap::new();
+        ins_fp16.insert(a2, deterministic_weights_f32(0x6363, 4 * 100, 0.5));
+
+        let mut pp_cfg = SchedulerConfig::with_sram_budget(8192);
+        pp_cfg.double_buffer_pingpong = true;
+        let pp_sched = schedule_graph(&g_fp16, &pp_cfg).unwrap();
+        assert!(pp_sched.tiles.iter().any(|t| t.accumulate_partial));
+        assert!(pp_sched.tiles.iter().any(|t| t.sram_bank_base_offset == 4096));
+        let pp_hwx = compile_and_emit(&g_fp16, &pp_sched, &EmitConfig::m2_h14_default()).unwrap();
+        let pp_dec = decode_hwx(pp_hwx.as_bytes()).unwrap();
+
+        let fp16_ref = eval_graph(&g_fp16, &ins_fp16, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        let pp_sim = simulate_scheduled_graph(&g_fp16, &pp_sched, &ins_fp16).unwrap();
+        let pp_bin = simulate_hwx(&pp_dec, &ins_fp16, &pp_cfg).unwrap();
+        assert_eq!(pp_sim.outputs[&y2], fp16_ref[&y2]);
+        assert_eq!(pp_bin.outputs[&y2], fp16_ref[&y2]);
+    }
+
+    #[test]
+    fn mixed_dtype_per_op_3d_bias_layernorm_and_residual_add_respect_sram_bounds() {
+        // 1. Mixed-dtype PerOp3d MatMul: Int8 input/weight + Fp32 bias + Int8 output.
+        let mut b1 = H14GraphBuilder::new("mixed_int8_fp32_bias");
+        let a = b1
+            .input("a", TensorShape::matrix2d(4, 100), DType::Int8)
+            .unwrap();
+        let w = b1
+            .weight(
+                "w",
+                TensorShape::matrix2d(64, 100),
+                DType::Int8,
+                Some((0..64i32 * 100).map(|i| ((i % 7) - 3) as f32).collect()),
+            )
+            .unwrap();
+        let bias = b1
+            .weight(
+                "b",
+                TensorShape::nchw(1, 1, 1, 64),
+                DType::Fp32,
+                Some((0..64).map(|i| (i as f32) * 0.25 - 4.0).collect()),
+            )
+            .unwrap();
+        let y1 = b1
+            .matmul("mm", a, w, Some(bias), true, 0.05, DType::Int8)
+            .unwrap();
+        b1.mark_output(y1).unwrap();
+        let g1 = b1.build().unwrap();
+        let mut ins1 = BTreeMap::new();
+        ins1.insert(a, (0..4i32 * 100).map(|i| ((i % 9) - 4) as f32).collect());
+        let cfg1 = SchedulerConfig::with_sram_budget(4096);
+        let s1 = schedule_graph(&g1, &cfg1).unwrap();
+        assert_eq!(s1.strategy, TileStrategy::PerOp3d);
+        let h1 = compile_and_emit(&g1, &s1, &EmitConfig::m2_h14_default()).unwrap();
+        let d1 = decode_hwx(h1.as_bytes()).unwrap();
+        let r1 = eval_graph(&g1, &ins1, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        assert_eq!(simulate_scheduled_graph(&g1, &s1, &ins1).unwrap().outputs[&y1], r1[&y1]);
+        assert_eq!(simulate_hwx(&d1, &ins1, &cfg1).unwrap().outputs[&y1], r1[&y1]);
+
+        // 2. Mixed-dtype PerOp3d LayerNorm: Fp16 input/output + Fp32 gamma & beta (axis = W, H = 1).
+        let mut b2 = H14GraphBuilder::new("mixed_fp16_fp32_ln");
+        let x2 = b2
+            .input("x", TensorShape::nchw(1, 32, 1, 64), DType::Fp16)
+            .unwrap();
+        let g_t = b2
+            .weight(
+                "gamma",
+                TensorShape::channel_vec(64),
+                DType::Fp32,
+                Some((0..64).map(|i| 0.8 + (i as f32) * 0.01).collect()),
+            )
+            .unwrap();
+        let bt_t = b2
+            .weight(
+                "beta",
+                TensorShape::channel_vec(64),
+                DType::Fp32,
+                Some((0..64).map(|i| -0.5 + (i as f32) * 0.02).collect()),
+            )
+            .unwrap();
+        let y2 = b2
+            .layer_norm("ln", x2, Some(g_t), Some(bt_t), TensorAxis::W, 1e-5, false, DType::Fp16)
+            .unwrap();
+        b2.mark_output(y2).unwrap();
+        let g2 = b2.build().unwrap();
+        let mut ins2 = BTreeMap::new();
+        ins2.insert(x2, deterministic_weights_f32(0x7171, 32 * 64, 1.5));
+        let cfg2 = SchedulerConfig::with_sram_budget(2048);
+        let s2 = schedule_graph(&g2, &cfg2).unwrap();
+        assert_eq!(s2.strategy, TileStrategy::PerOp3d);
+        let h2 = compile_and_emit(&g2, &s2, &EmitConfig::m2_h14_default()).unwrap();
+        let d2 = decode_hwx(h2.as_bytes()).unwrap();
+        let r2 = eval_graph(&g2, &ins2, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        assert_eq!(simulate_scheduled_graph(&g2, &s2, &ins2).unwrap().outputs[&y2], r2[&y2]);
+        assert_eq!(simulate_hwx(&d2, &ins2, &cfg2).unwrap().outputs[&y2], r2[&y2]);
+
+        // 3. PerOp3d ResidualAdd with same-shape rhs: H=1, W=1 forces PerOp3d so lhs & rhs
+        //    are DMA-loaded via dedicated SRAM allocations (zero host bypass).
+        let mut b3 = H14GraphBuilder::new("per_op_3d_res_add");
+        let lhs = b3
+            .input("lhs", TensorShape::nchw(1, 2048, 1, 1), DType::Fp16)
+            .unwrap();
+        let rhs = b3
+            .input("rhs", TensorShape::nchw(1, 2048, 1, 1), DType::Fp16)
+            .unwrap();
+        let y3 = b3
+            .residual_add("add", lhs, rhs, 1.0, 0.5, false, DType::Fp16)
+            .unwrap();
+        b3.mark_output(y3).unwrap();
+        let g3 = b3.build().unwrap();
+        let mut ins3 = BTreeMap::new();
+        ins3.insert(lhs, deterministic_weights_f32(0x8181, 2048, 1.2));
+        ins3.insert(rhs, deterministic_weights_f32(0x8282, 2048, 0.9));
+        let cfg3 = SchedulerConfig::with_sram_budget(2048);
+        let s3 = schedule_graph(&g3, &cfg3).unwrap();
+        assert_eq!(s3.strategy, TileStrategy::PerOp3d);
+        let h3 = compile_and_emit(&g3, &s3, &EmitConfig::m2_h14_default()).unwrap();
+        let d3 = decode_hwx(h3.as_bytes()).unwrap();
+        let r3 = eval_graph(&g3, &ins3, EvalPrecision::H14Fp16AccumFp32).unwrap();
+        assert_eq!(simulate_scheduled_graph(&g3, &s3, &ins3).unwrap().outputs[&y3], r3[&y3]);
+        assert_eq!(simulate_hwx(&d3, &ins3, &cfg3).unwrap().outputs[&y3], r3[&y3]);
+    }
+
+    #[test]
+    fn self_operand_per_op_3d_matmul_x_xt_matches_reference_including_tail_tiles() {
+        // Test both 64x64 (exact tile multiples) and 40x40 (tail cur_m=8 < cur_n=16, which
+        // previously overran 512 B into adjacent SRAM when src0 and src1 aliased!).
+        for dim in [64usize, 40usize] {
+            let mut b = H14GraphBuilder::new(format!("self_matmul_{dim}x{dim}"));
+            let x = b
+                .input("x", TensorShape::matrix2d(dim, dim), DType::Fp16)
+                .unwrap();
+            let y = b.matmul("x_xt", x, x, None, true, 1.0, DType::Fp16).unwrap();
+            b.mark_output(y).unwrap();
+            let g = b.build().unwrap();
+
+            let mut ins = BTreeMap::new();
+            ins.insert(x, deterministic_weights_f32(0x9191 + dim as u64, dim * dim, 0.5));
+
+            let cfg = SchedulerConfig::with_sram_budget(8192);
+            let sched = schedule_graph(&g, &cfg).unwrap();
+            assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+            let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+            let decoded = decode_hwx(hwx.as_bytes()).unwrap();
+
+            let ref_fp16 = eval_graph(&g, &ins, EvalPrecision::H14Fp16AccumFp32).unwrap();
+            let sim_sched = simulate_scheduled_graph(&g, &sched, &ins).unwrap();
+            let sim_hwx = simulate_hwx(&decoded, &ins, &cfg).unwrap();
+
+            assert_eq!(
+                sim_sched.outputs[&y], ref_fp16[&y],
+                "PerOp3d schedule sim for {dim}x{dim} X @ X^T must match H14 FP16 reference bit-for-bit"
+            );
+            assert_eq!(
+                sim_hwx.outputs[&y], ref_fp16[&y],
+                "PerOp3d HWX sim for {dim}x{dim} X @ X^T must match H14 FP16 reference bit-for-bit"
+            );
+            assert!(sim_sched.metrics.meets_h14_guardrails());
+            assert!(sim_hwx.metrics.meets_h14_guardrails());
+        }
+    }
+
+    #[test]
+    fn k_split_simulator_rejects_truncated_gapped_overlapping_oob_tiles_and_oom_bomb() {
+        let mut b = H14GraphBuilder::new("ksplit_range_guards");
+        let a = b
+            .input("a", TensorShape::matrix2d(16, 64), DType::Fp16)
+            .unwrap();
+        let w = b
+            .weight(
+                "w",
+                TensorShape::matrix2d(32, 64),
+                DType::Fp16,
+                Some(deterministic_weights_f32(0x5252, 32 * 64, 0.25)),
+            )
+            .unwrap();
+        let y = b.matmul("mm", a, w, None, true, 1.0, DType::Fp16).unwrap();
+        b.mark_output(y).unwrap();
+        let g = b.build().unwrap();
+        let mut ins = BTreeMap::new();
+        ins.insert(a, deterministic_weights_f32(0x5353, 16 * 64, 0.5));
+
+        let cfg = SchedulerConfig::with_sram_budget(4096);
+        let sched = schedule_graph(&g, &cfg).unwrap();
+        assert_eq!(sched.strategy, TileStrategy::PerOp3d);
+        assert!(sched.tiles.iter().any(|t| t.accumulate_partial));
+        let hwx = compile_and_emit(&g, &sched, &EmitConfig::m2_h14_default()).unwrap();
+        let decoded = decode_hwx(hwx.as_bytes()).unwrap();
+
+        // 1. Truncated K-range starting at k0 = 32 with accumulate_partial = false -> MUST fail!
+        let mut trunc = decoded.clone();
+        trunc.tiles.truncate(1);
+        trunc.task_descriptors.truncate(1);
+        trunc.tiles[0].k_start = 32;
+        trunc.tiles[0].k_len = 32;
+        trunc.tiles[0].accumulate_partial = false;
+        trunc.task_descriptors[0].tile_k_start = 32;
+        trunc.task_descriptors[0].tile_k_len = 32;
+        trunc.task_descriptors[0].subop_flags &= !(1 << 4);
+        trunc.task_descriptors[0].td_flags = crate::hwx_emit::TD_FLAG_FINAL;
+        trunc.task_descriptors[0].next_td_offset = 0;
+        assert!(
+            simulate_hwx(&trunc, &ins, &cfg).is_err(),
+            "truncated K-slice starting at k0=32 must be rejected"
+        );
+
+        // 2. Gapped K-split (tile 1 skips ahead in K) -> MUST fail!
+        let mut gapped = decoded.clone();
+        let k_step = gapped.task_descriptors[0].tile_k_len;
+        assert!(gapped.tiles.len() >= 2 && gapped.tiles[1].accumulate_partial);
+        gapped.tiles[1].k_start = k_step + 8;
+        gapped.tiles[1].k_len = 8;
+        gapped.task_descriptors[1].tile_k_start = k_step + 8;
+        gapped.task_descriptors[1].tile_k_len = 8;
+        assert!(
+            simulate_hwx(&gapped, &ins, &cfg).is_err(),
+            "gapped K-split continuation must be rejected"
+        );
+
+        // 3. Overlapping K-split (tile 1 restarts at k0 = 0 while accumulate_partial = true) -> MUST fail!
+        let mut overlap = decoded.clone();
+        overlap.tiles[1].k_start = 0;
+        overlap.task_descriptors[1].tile_k_start = 0;
+        assert!(
+            simulate_hwx(&overlap, &ins, &cfg).is_err(),
+            "overlapping K-split continuation must be rejected"
+        );
+
+        // 4. Out-of-bounds tile_k_start + tile_k_len > dims.k -> MUST return Err (never panic!).
+        let mut oob_k = decoded.clone();
+        oob_k.tiles[0].k_start = 48;
+        oob_k.tiles[0].k_len = 32;
+        oob_k.task_descriptors[0].tile_k_start = 48;
+        oob_k.task_descriptors[0].tile_k_len = 32;
+        assert!(
+            simulate_hwx(&oob_k, &ins, &cfg).is_err(),
+            "out-of-bounds K tile range must return Err without panicking"
+        );
+
+        // 5. In-memory OOM bomb DecodedHwx with huge shape (1,1,1,0x7FFF_FFFF) -> MUST return Err!
+        let mut oom = decoded;
+        oom.generic.tensors[0].shape = TensorShape::nchw(1, 1, 1, 0x7fff_ffff);
+        assert!(matches!(
+            simulate_hwx(&oom, &ins, &cfg),
+            Err(SimError::ShapeMismatch(_))
         ));
     }
 }
